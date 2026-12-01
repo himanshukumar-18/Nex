@@ -311,6 +311,169 @@ class AgentRuntimeClient:
         res_data = self.request("POST", "/api/v1/tasks/verify", json_data=req.to_dict())
         return AgentTaskResponseContract.from_dict(res_data)
 
+    # -----------------------------------------------------------------------
+    # Phase 2: Agent Run Execution Coordinator Operations
+    # -----------------------------------------------------------------------
+
+    def dispatch_execution(
+        self,
+        *,
+        run_id: str,
+        command: str,
+        task_description: str = "",
+        target_path: str = "",
+        repository_id: Optional[str] = None,
+        commit_sha: Optional[str] = None,
+        config: Optional[Dict[str, Any]] = None,
+        timeout_seconds: Optional[float] = None,
+        dispatch_id: Optional[str] = None,
+        correlation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Dispatch an execution request to the FastAPI Agent Execution Coordinator.
+        """
+        payload: Dict[str, Any] = {
+            "run_id": run_id,
+            "command": command,
+            "task_description": task_description,
+            "target_path": target_path,
+            "repository_id": repository_id,
+            "commit_sha": commit_sha,
+            "config": config or {},
+        }
+        if timeout_seconds is not None:
+            payload["timeout_seconds"] = timeout_seconds
+        if dispatch_id is not None:
+            payload["dispatch_id"] = dispatch_id
+
+        headers = {}
+        if correlation_id:
+            headers[self.CORRELATION_ID_HEADER] = correlation_id
+
+        return self.request(
+            "POST",
+            f"/api/v1/internal/agent-runs/{run_id}/execute/",
+            json_data=payload,
+            custom_headers=headers if headers else None,
+        )
+
+    def cancel_execution(self, run_id: str, correlation_id: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Deliver cancellation signal to active execution on FastAPI runtime.
+        """
+        headers = {}
+        if correlation_id:
+            headers[self.CORRELATION_ID_HEADER] = correlation_id
+
+        return self.request(
+            "POST",
+            f"/api/v1/internal/agent-runs/{run_id}/cancel/",
+            custom_headers=headers if headers else None,
+        )
+
+    def resume_execution(
+        self,
+        run_id: str,
+        approved: bool,
+        reason: str = "",
+        actor_id: Optional[str] = None,
+        command: str = "inspect",
+        correlation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Deliver human approval decision to paused execution on FastAPI runtime.
+        """
+        payload: Dict[str, Any] = {
+            "approved": approved,
+            "reason": reason,
+            "actor_id": actor_id or "",
+            "command": command,
+        }
+        headers = {}
+        if correlation_id:
+            headers[self.CORRELATION_ID_HEADER] = correlation_id
+
+        return self.request(
+            "POST",
+            f"/api/v1/internal/agent-runs/{run_id}/resume/",
+            json_data=payload,
+            custom_headers=headers if headers else None,
+        )
+
+    def get_execution_status(self, run_id: str, correlation_id: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Query active execution telemetry from FastAPI runtime.
+        """
+        headers = {}
+        if correlation_id:
+            headers[self.CORRELATION_ID_HEADER] = correlation_id
+
+        return self.request(
+            "GET",
+            f"/api/v1/internal/agent-runs/{run_id}/status/",
+            custom_headers=headers if headers else None,
+        )
+
+    def trigger_repository_index(
+        self,
+        repository_id: str,
+        file_samples: list[dict[str, Any]],
+        manifests: dict[str, str],
+        file_inventory: list[str],
+        existing_hashes: Optional[dict[str, str]] = None,
+        existing_chunk_hashes: Optional[list[str]] = None,
+        inventory_complete: bool = False,
+        reindex: bool = False,
+        commit_sha: str = "",
+        branch: str = "",
+        correlation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Dispatch repository intelligence indexing job to FastAPI runtime.
+        """
+        payload: Dict[str, Any] = {
+            "repository_id": repository_id,
+            "file_samples": file_samples,
+            "manifests": manifests,
+            "file_inventory": file_inventory,
+            "existing_hashes": existing_hashes or {},
+            "existing_chunk_hashes": existing_chunk_hashes or [],
+            "inventory_complete": inventory_complete,
+            "reindex": reindex,
+            "commit_sha": commit_sha,
+            "branch": branch,
+            "correlation_id": correlation_id or "",
+        }
+        headers = {}
+        if correlation_id:
+            headers[self.CORRELATION_ID_HEADER] = correlation_id
+
+        return self.request(
+            "POST",
+            f"/api/v1/internal/repositories/{repository_id}/index/",
+            json_data=payload,
+            custom_headers=headers if headers else None,
+        )
+
+    def embed_query(
+        self,
+        query: str,
+        correlation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Generate a dense query embedding via FastAPI runtime's centralized LLMProvider.
+        """
+        headers = {}
+        if correlation_id:
+            headers[self.CORRELATION_ID_HEADER] = correlation_id
+
+        return self.request(
+            "POST",
+            "/api/v1/internal/repositories/embed-query/",
+            json_data={"query": query, "correlation_id": correlation_id or ""},
+            custom_headers=headers if headers else None,
+        )
+
     def get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return self.request("GET", path, params=params)
 

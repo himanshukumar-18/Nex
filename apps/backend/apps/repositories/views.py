@@ -9,7 +9,6 @@ from __future__ import annotations
 import datetime
 import json
 import logging
-from typing import Any
 
 from django.conf import settings
 from django.db import transaction
@@ -24,6 +23,8 @@ from rest_framework.views import APIView
 
 from apps.accounts.models import User
 from apps.api.pagination import NexPageNumberPagination
+from apps.api.permissions import HasInternalServiceKey
+from apps.api.runtime_client import AgentRuntimeError, runtime_client
 from apps.api.throttling import (
     AnonymousRateThrottle,
     AuthenticatedRateThrottle,
@@ -31,33 +32,47 @@ from apps.api.throttling import (
 )
 from apps.audit_logs.models import SecurityAuditEvent
 from apps.repositories.models import (
+    CodeDependency,
+    CodeSymbol,
     GitHubInstallation,
     GitHubWebhookEvent,
     GitOperation,
     PullRequest,
     Repository,
+    RepositoryIndex,
 )
 from apps.repositories.serializers import (
+    CodeDependencySerializer,
+    CodeSymbolSerializer,
     GitHubInstallationSerializer,
-    GitHubInstallInitResponseSerializer,
-    GitHubStatusResponseSerializer,
     GitOperationCreateSerializer,
     GitOperationSerializer,
+    InternalRepositorySearchRequestSerializer,
     PullRequestCreateSerializer,
     PullRequestPreviewRequestSerializer,
     PullRequestSerializer,
-    PushTokenResponseSerializer,
     RepositoryDetailSerializer,
+    RepositoryImpactRequestSerializer,
+    RepositoryIndexSerializer,
+    RepositoryIndexTriggerSerializer,
+    RepositorySearchRequestSerializer,
+    RepositorySearchResultSerializer,
     RepositorySerializer,
     RepositorySyncRequestSerializer,
-    RepositorySyncResponseSerializer,
 )
 from apps.repositories.services.github_app import (
     GitHubAppAuthenticationError,
-    GitHubAppConfigurationError,
     GitHubAppError,
     GitHubAppService,
     GitHubInstallationNotFoundError,
+)
+from apps.repositories.services.intelligence import (
+    compute_repository_impact,
+    get_existing_file_hashes_for_indexing,
+    get_repository_intelligence_overview,
+    get_reusable_chunk_hashes,
+    hybrid_search_repository_intelligence,
+    save_repository_index_batch,
 )
 from apps.repositories.services.pull_request import PullRequestService
 from apps.repositories.services.sync import RepositorySyncService
@@ -984,6 +999,362 @@ class RepositoryPullRequestSyncView(APIView):
             ip_address=ip_addr,
         )
         return Response(PullRequestSerializer(pr_record).data, status=status.HTTP_200_OK)
+
+
+# ---------------------------------------------------------------------------
+# Step 14 — Repository Intelligence Views
+# ---------------------------------------------------------------------------
+
+
+class RepositoryIndexTriggerView(APIView):
+    """
+    Trigger repository intelligence indexing via FastAPI Agent Runtime.
+    Enforces object-level ownership check.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [AuthenticatedRateThrottle]
+
+    def post(self, request: Request, id: str) -> Response:
+        repo = get_object_or_404(Repository, id=id, owner=request.user)
+        serializer = RepositoryIndexTriggerSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        correlation_id = getattr(request, "correlation_id", "no-correlation-id")
+        effective_reindex = bool(data.get("reindex", False) or data.get("force", False))
+        inventory_complete = bool(data.get("inventory_complete", False))
+
+        # Fetch complete-embedding file hashes so incomplete files automatically backfill
+        existing_hashes = get_existing_file_hashes_for_indexing(repo)
+        reusable_chunk_hashes = sorted(get_reusable_chunk_hashes(repo))
+
+        try:
+            res = runtime_client.trigger_repository_index(
+                repository_id=str(repo.id),
+                file_samples=data.get("file_samples", []),
+                manifests=data.get("manifests", {}),
+                file_inventory=data.get("file_inventory", []),
+                existing_hashes=existing_hashes,
+                existing_chunk_hashes=reusable_chunk_hashes,
+                inventory_complete=inventory_complete,
+                reindex=effective_reindex,
+                commit_sha=data.get("commit_sha", ""),
+                branch=data.get("branch", ""),
+                correlation_id=correlation_id,
+            )
+            return Response(res, status=status.HTTP_200_OK)
+        except Exception as exc:
+            logger.error("Failed to dispatch repository indexing for %s: %s", repo.full_name, exc)
+            return Response(
+                {"error": "indexing_dispatch_failed", "message": str(exc)},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+
+class RepositoryIndexStatusView(APIView):
+    """Query current repository indexing status and progress."""
+
+    permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [AuthenticatedRateThrottle]
+
+    def get(self, request: Request, id: str) -> Response:
+        repo = get_object_or_404(Repository, id=id, owner=request.user)
+        latest_index = (
+            RepositoryIndex.objects.filter(repository=repo)
+            .order_by("-index_version")
+            .first()
+        )
+        if not latest_index:
+            return Response(
+                {
+                    "repository_id": str(repo.id),
+                    "status": "not_indexed",
+                    "index_version": 0,
+                    "total_files": 0,
+                    "indexed_files": 0,
+                    "total_symbols": 0,
+                    "total_chunks": 0,
+                    "started_at": None,
+                    "completed_at": None,
+                },
+                status=status.HTTP_200_OK,
+            )
+        return Response(RepositoryIndexSerializer(latest_index).data, status=status.HTTP_200_OK)
+
+
+class RepositoryIntelligenceOverviewView(APIView):
+    """Retrieve repository architecture layers, detected technologies, and statistics."""
+
+    permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [AuthenticatedRateThrottle]
+
+    def get(self, request: Request, id: str) -> Response:
+        repo = get_object_or_404(Repository, id=id, owner=request.user)
+        data = get_repository_intelligence_overview(repo)
+        return Response(data, status=status.HTTP_200_OK)
+
+
+class RepositorySearchView(APIView):
+    """Execute hybrid RAG search (pgvector cosine + PostgreSQL FTS + RRF) within user's repository."""
+
+    permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [AuthenticatedRateThrottle]
+
+    def get(self, request: Request, id: str) -> Response:
+        repo = get_object_or_404(Repository, id=id, owner=request.user)
+        serializer = RepositorySearchRequestSerializer(data=request.query_params)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        query_text = data["q"]
+        mode = data.get("mode", "hybrid")
+        search_type = data.get("type", "all")
+        symbol_type = data.get("symbol_type") or ""
+
+        query_vector = None
+        semantic_error: str | None = None
+        needs_embedding = mode in ("hybrid", "semantic") and search_type != "symbol"
+
+        if needs_embedding:
+            try:
+                embed_resp = runtime_client.embed_query(
+                    query=query_text,
+                    correlation_id=getattr(request, "correlation_id", None),
+                )
+                query_vector = embed_resp.get("embedding")
+                if not isinstance(query_vector, list):
+                    semantic_error = "Agent Runtime returned invalid query embedding payload."
+                    query_vector = None
+            except AgentRuntimeError as exc:
+                semantic_error = str(exc)
+            except Exception as exc:
+                semantic_error = f"Query embedding generation failed: {exc}"
+
+            if mode == "semantic" and semantic_error:
+                return Response(
+                    {
+                        "error": "semantic_embedding_failed",
+                        "message": semantic_error,
+                    },
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+
+        try:
+            payload = hybrid_search_repository_intelligence(
+                repository=repo,
+                query=query_text,
+                query_vector=query_vector,
+                semantic_error=semantic_error,
+                mode=mode,
+                search_type=search_type,
+                symbol_type=symbol_type,
+                path_prefix=data.get("path", ""),
+                language=data.get("language", ""),
+                limit=data.get("limit", 20),
+                max_context_chars=data.get("max_context_chars", 24000),
+                include_dependencies=data.get("include_dependencies", False),
+            )
+        except ValueError as exc:
+            return Response({"error": "invalid_search_parameters", "message": str(exc)}, status=status.HTTP_422_UNPROCESSABLE_ENTITY)
+        except RuntimeError as exc:
+            return Response({"error": "search_unavailable", "message": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+        out = RepositorySearchResultSerializer(payload["results"], many=True).data
+        payload["results"] = out
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class RepositorySymbolsView(APIView):
+    """Query extracted code symbols for a repository with optional filters."""
+
+    permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [AuthenticatedRateThrottle]
+
+    def get(self, request: Request, id: str) -> Response:
+        repo = get_object_or_404(Repository, id=id, owner=request.user)
+        path = request.query_params.get("path", "").strip()
+        name = request.query_params.get("name", "").strip()
+        kind = request.query_params.get("kind", "").strip()
+        limit = min(int(request.query_params.get("limit", 50)), 200)
+
+        qs = CodeSymbol.objects.filter(repository=repo).select_related("indexed_file")
+        if path:
+            qs = qs.filter(indexed_file__path__icontains=path)
+        if name:
+            qs = qs.filter(name__icontains=name)
+        if kind:
+            qs = qs.filter(kind__iexact=kind)
+
+        symbols = qs.order_by("indexed_file__path", "start_line")[:limit]
+        return Response(CodeSymbolSerializer(symbols, many=True).data, status=status.HTTP_200_OK)
+
+
+class RepositoryDependenciesView(APIView):
+    """Query internal/external dependencies and circular cycles for a repository."""
+
+    permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [AuthenticatedRateThrottle]
+
+    def get(self, request: Request, id: str) -> Response:
+        repo = get_object_or_404(Repository, id=id, owner=request.user)
+        path = request.query_params.get("path", "").strip()
+        internal_only = request.query_params.get("internal_only", "").lower() in ("true", "1")
+
+        qs = CodeDependency.objects.filter(repository=repo).select_related(
+            "source_file", "target_file"
+        )
+        if path:
+            qs = qs.filter(Q(source_file__path__icontains=path) | Q(target_module__icontains=path))
+        if internal_only:
+            qs = qs.filter(is_internal=True)
+
+        deps = qs[:200]
+
+        overview = get_repository_intelligence_overview(repo)
+        circular = overview.get("circular_dependencies", [])
+
+        return Response(
+            {
+                "repository_id": str(repo.id),
+                "total_dependencies": qs.count(),
+                "circular_dependencies": circular,
+                "dependencies": CodeDependencySerializer(deps, many=True).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class RepositoryImpactView(APIView):
+    """Compute change blast radius for a given file or symbol."""
+
+    permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [AuthenticatedRateThrottle]
+
+    def post(self, request: Request, id: str) -> Response:
+        repo = get_object_or_404(Repository, id=id, owner=request.user)
+        serializer = RepositoryImpactRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        target = data.get("file_path") or data.get("symbol") or ""
+        max_depth = data.get("max_depth", 3)
+
+        impact = compute_repository_impact(
+            repository=repo,
+            target_component=target,
+            max_depth=max_depth,
+        )
+        return Response(impact, status=status.HTTP_200_OK)
+
+
+class InternalRepositoryIndexBatchView(APIView):
+    """
+    Authenticated internal endpoint for Agent Runtime to persist
+    parsed repository intelligence batches (symbols, chunks, dependencies).
+    """
+
+    permission_classes = [HasInternalServiceKey]
+
+    def post(self, request: Request, id: str) -> Response:
+        repo = get_object_or_404(Repository, id=id)
+        index_record = save_repository_index_batch(repo, request.data)
+        return Response(
+            {
+                "repository_id": str(repo.id),
+                "status": "persisted",
+                "index_status": index_record.status,
+                "error_message": index_record.error_message or None,
+                "index_version": index_record.index_version,
+                "total_files": index_record.total_files,
+                "indexed_files": index_record.indexed_files,
+                "total_symbols": index_record.total_symbols,
+                "total_chunks": index_record.total_chunks,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class InternalRepositoryIntelligenceView(APIView):
+    """
+    Authenticated internal endpoint for Agent Runtime to retrieve
+    repository intelligence overview (architecture layers, dependencies, stats).
+    Protected strictly by HasInternalServiceKey.
+    """
+
+    permission_classes = [HasInternalServiceKey]
+
+    def get(self, request: Request, id: str) -> Response:
+        repo = get_object_or_404(Repository, id=id, is_active=True)
+        run_id = request.query_params.get("run_id")
+        if run_id:
+            from apps.agent_runs.models import AgentRun
+
+            agent_run = AgentRun.objects.filter(id=run_id).first()
+            if not agent_run or str(agent_run.repository_id) != str(repo.id):
+                return Response(
+                    {"error": "AgentRun is not authorized for this repository."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+        data = get_repository_intelligence_overview(repo)
+        return Response(data, status=status.HTTP_200_OK)
+
+
+class InternalRepositorySearchView(APIView):
+    """
+    Authenticated internal endpoint for Agent Runtime RAG nodes to perform
+    pgvector + PostgreSQL FTS hybrid retrieval strictly scoped to a repository.
+    """
+
+    permission_classes = [HasInternalServiceKey]
+
+    def post(self, request: Request, id: str) -> Response:
+        repo = get_object_or_404(Repository, id=id, is_active=True)
+        serializer = InternalRepositorySearchRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        run_id = data.get("run_id")
+        if run_id:
+            from apps.agent_runs.models import AgentRun
+
+            agent_run = AgentRun.objects.filter(id=run_id).first()
+            if not agent_run or str(agent_run.repository_id) != str(repo.id):
+                return Response(
+                    {"error": "AgentRun is not authorized for this repository."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+        try:
+            payload = hybrid_search_repository_intelligence(
+                repository=repo,
+                query=data["query"],
+                query_vector=data.get("query_vector"),
+                semantic_error=data.get("semantic_error") or None,
+                mode=data.get("mode", "hybrid"),
+                search_type=data.get("type", "all"),
+                symbol_type=data.get("symbol_type") or "",
+                path_prefix=data.get("path", ""),
+                language=data.get("language", ""),
+                limit=data.get("limit", 12),
+                max_context_chars=data.get("max_context_chars", 16000),
+                include_dependencies=data.get("include_dependencies", True),
+            )
+        except ValueError as exc:
+            return Response(
+                {"error": "invalid_search_parameters", "message": str(exc)},
+                status=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
+        except RuntimeError as exc:
+            return Response(
+                {"error": "search_unavailable", "message": str(exc)},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        out = RepositorySearchResultSerializer(payload["results"], many=True).data
+        payload["results"] = out
+        return Response(payload, status=status.HTTP_200_OK)
+
 
 
 

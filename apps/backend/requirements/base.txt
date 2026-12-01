@@ -34,3 +34,6 @@ firebase-admin==6.6.0
 # Cross-Origin Resource Sharing (CORS) headers for React frontend
 django-cors-headers==4.7.0
 
+# PostgreSQL vector extension integration for semantic search & embeddings
+pgvector==0.3.6
+

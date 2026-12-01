@@ -6,15 +6,15 @@ Automatically propagates the active X-Correlation-Id header on outbound requests
 """
 
 import logging
-from typing import AsyncIterator, Optional
-import httpx
+from collections.abc import AsyncIterator
 
+import httpx
 from app.core.config import settings
 from app.core.logging import get_correlation_id
 
 logger = logging.getLogger("agent_runtime.http_client")
 
-_http_client: Optional[httpx.AsyncClient] = None
+_http_client: httpx.AsyncClient | None = None
 
 
 async def _propagate_correlation_id(request: httpx.Request) -> None:
@@ -34,8 +34,14 @@ async def init_http_client() -> httpx.AsyncClient:
         return _http_client
 
     logger.info("Initializing httpx AsyncClient for inter-service communication")
+    headers = {
+        "X-Internal-Service-Key": settings.internal_service_secret,
+        "Accept": "application/json",
+        "User-Agent": "NEX-Agent-Runtime/1.0",
+    }
     _http_client = httpx.AsyncClient(
         base_url=settings.backend_url,
+        headers=headers,
         timeout=httpx.Timeout(settings.backend_timeout_seconds, connect=3.0),
         event_hooks={"request": [_propagate_correlation_id]},
     )
@@ -67,6 +73,17 @@ async def check_backend_health() -> bool:
     except Exception as exc:
         logger.warning("Backend health check failed: %s", exc)
         return False
+
+
+async def get_http_client_instance() -> httpx.AsyncClient:
+    """
+    Direct accessor for the active async HTTP client instance.
+    Initializes client if not yet initialized.
+    """
+    global _http_client
+    if _http_client is None:
+        return await init_http_client()
+    return _http_client
 
 
 async def get_http_client() -> AsyncIterator[httpx.AsyncClient]:

@@ -163,6 +163,93 @@ export async function syncPullRequest(repoId, number) {
   return response.data;
 }
 
+/**
+ * Trigger background or inline repository indexing.
+ *
+ * @param {string} repoId - Repository UUID.
+ * @param {Object} [data] - { reindex?: boolean, force?: boolean, inventory_complete?: boolean, branch?: string }
+ * @returns {Promise<Object>}
+ */
+export async function triggerRepoIndex(repoId, data = {}) {
+  const response = await api.post(`/repositories/${repoId}/index/`, data);
+  return response.data;
+}
+
+/**
+ * Fetch current repository index status and metrics.
+ *
+ * @param {string} repoId - Repository UUID.
+ * @returns {Promise<Object>}
+ */
+export async function getRepoIndexStatus(repoId) {
+  const response = await api.get(`/repositories/${repoId}/index/status/`);
+  return response.data;
+}
+
+/**
+ * Fetch comprehensive repository intelligence overview (structure, stats, architecture, cycles).
+ *
+ * @param {string} repoId - Repository UUID.
+ * @returns {Promise<Object>}
+ */
+export async function getRepoIntelligence(repoId) {
+  const response = await api.get(`/repositories/${repoId}/intelligence/`);
+  return response.data;
+}
+
+/**
+ * Search repository intelligence (hybrid pgvector semantic + PostgreSQL FTS + RRF).
+ *
+ * @param {string} repoId - Repository UUID.
+ * @param {Object} [params] - { q: string, mode?: 'hybrid'|'semantic'|'lexical', type?: string, symbol_type?: string, path?: string, language?: string, limit?: number, include_dependencies?: boolean }
+ * @returns {Promise<Object>}
+ */
+export async function searchRepoIntelligence(repoId, params = {}) {
+  const response = await api.get(`/repositories/${repoId}/intelligence/search/`, { params });
+  return response.data;
+}
+
+/**
+ * Fetch extracted code symbols for a repository.
+ *
+ * @param {string} repoId - Repository UUID.
+ * @param {Object} [params] - { file_path?: string, symbol_type?: string, search?: string, limit?: number }
+ * @returns {Promise<Object>}
+ */
+export async function getRepoSymbols(repoId, params = {}) {
+  const response = await api.get(`/repositories/${repoId}/intelligence/symbols/`, { params });
+  return response.data;
+}
+
+/**
+ * Fetch module dependency relationships and circular dependencies.
+ *
+ * @param {string} repoId - Repository UUID.
+ * @param {Object} [params] - { file_path?: string, is_external?: boolean }
+ * @returns {Promise<Object>}
+ */
+export async function getRepoDependencies(repoId, params = {}) {
+  const response = await api.get(`/repositories/${repoId}/intelligence/dependencies/`, { params });
+  return response.data;
+}
+
+/**
+ * Perform change impact blast radius analysis.
+ *
+ * @param {string} repoId - Repository UUID.
+ * @param {Object} data - { changed_files: string[], proposed_changes?: Array }
+ * @returns {Promise<Object>}
+ */
+export async function analyzeImpact(repoId, data) {
+  const payload = {
+    file_path: data.file_path || (Array.isArray(data.changed_files) ? data.changed_files[0] : ''),
+    symbol: data.symbol || '',
+    max_depth: data.max_depth || 3,
+  };
+  const response = await api.post(`/repositories/${repoId}/intelligence/impact/`, payload);
+  return response.data;
+}
+
 export const repositoryApi = {
   getRepositories,
   getRepository,
@@ -175,6 +262,13 @@ export const repositoryApi = {
   previewPullRequest,
   createPullRequest,
   syncPullRequest,
+  triggerRepoIndex,
+  getRepoIndexStatus,
+  getRepoIntelligence,
+  searchRepoIntelligence,
+  getRepoSymbols,
+  getRepoDependencies,
+  analyzeImpact,
 };
 
 export default repositoryApi;

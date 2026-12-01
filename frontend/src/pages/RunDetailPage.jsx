@@ -1,0 +1,543 @@
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { useParams, useNavigate, Link } from 'react-router-dom';
+import PageHeader from '@/layouts/PageHeader';
+import Badge from '@/components/ui/Badge';
+import Button from '@/components/ui/Button';
+import Skeleton from '@/components/ui/Skeleton';
+import Alert from '@/components/feedback/Alert';
+import Tabs from '@/components/ui/Tabs';
+import ConfirmDialog from '@/components/ui/ConfirmDialog';
+import { RunObservabilityPanel } from '@/components/runs/RunObservabilityPanel';
+import { InspectionReportViewer } from '@/components/runs/InspectionReportViewer';
+import { runsApi } from '@/services/runsApi';
+import {
+  ChevronLeft,
+  Clock,
+  Terminal,
+  Ban,
+  RefreshCw,
+  CheckCircle2,
+  AlertCircle,
+  Cpu,
+  FileSearch,
+  Activity,
+  Layers,
+  Database,
+  Radio,
+  FolderGit2,
+  ShieldAlert,
+  HelpCircle,
+} from 'lucide-react';
+
+const STATUS_VARIANT = {
+  queued: 'default',
+  running: 'cyan',
+  waiting_approval: 'yellow',
+  completed: 'green',
+  failed: 'red',
+  cancelled: 'default',
+};
+
+const STATUS_ICON = {
+  queued: Clock,
+  running: Cpu,
+  waiting_approval: Clock,
+  completed: CheckCircle2,
+  failed: AlertCircle,
+  cancelled: Ban,
+};
+
+function formatDuration(seconds) {
+  if (seconds == null) return '—';
+  if (seconds < 60) return `${seconds.toFixed(1)}s`;
+  const m = Math.floor(seconds / 60);
+  const s = Math.round(seconds % 60);
+  return `${m}m ${s}s`;
+}
+
+function formatTs(ts) {
+  if (!ts) return '—';
+  return new Date(ts).toLocaleString();
+}
+
+function MetaCell({ label, value, icon: Icon }) {
+  return (
+    <div className="p-3 bg-surface-elevated border border-border rounded flex flex-col gap-1">
+      <div className="flex items-center gap-1.5 text-text-secondary">
+        {Icon && <Icon size={11} />}
+        <span className="text-[10px] font-mono uppercase tracking-wider">{label}</span>
+      </div>
+      <span className="text-xs font-mono text-text-primary break-all">{value}</span>
+    </div>
+  );
+}
+
+/**
+ * RunDetailPage
+ *
+ * Dedicated page at /runs/:runId providing full agent run detail:
+ *   - Run header (ID, status, command, duration)
+ *   - Metadata grid (timestamps, target path, repository, source)
+ *   - 4-Tab engineering view:
+ *       1. EXECUTION: 12-stage stepper, real-time log stream, and event audit trail
+ *       2. REPORT: InspectionReportViewer with verified GitHub commit links and export
+ *       3. TELEMETRY: Detailed token usage, models used, and stage durations
+ *       4. DIAGNOSTICS: Error codes, failed stages, correlation IDs, and recovery advice
+ *   - Cancel action with confirmation modal for cancellable runs
+ */
+export function RunDetailPage() {
+  const { runId } = useParams();
+  const navigate = useNavigate();
+
+  const [run, setRun] = useState(null);
+  const [telemetry, setTelemetry] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  const [refreshing, setRefreshing] = useState(false);
+
+  // Tab State: 'execution' | 'report' | 'telemetry' | 'diagnostics'
+  const [activeTab, setActiveTab] = useState('execution');
+
+  const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
+  const [cancelLoading, setCancelLoading] = useState(false);
+  const [cancelError, setCancelError] = useState(null);
+
+  const fetchRun = useCallback(
+    async (isRefresh = false) => {
+      if (isRefresh) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+        setError(null);
+      }
+
+      try {
+        const [runData, telData] = await Promise.allSettled([
+          runsApi.getRun(runId),
+          runsApi.getRunTelemetry(runId),
+        ]);
+
+        if (runData.status === 'fulfilled' && runData.value) {
+          setRun(runData.value);
+          // Set initial default tab: if completed inspect run, prefer report
+          if (!isRefresh && runData.value.status === 'completed' && runData.value.result) {
+            setActiveTab('report');
+          } else if (!isRefresh && runData.value.status === 'failed') {
+            setActiveTab('diagnostics');
+          }
+        } else {
+          setError('Run not found.');
+          setRun(null);
+        }
+
+        if (telData.status === 'fulfilled' && telData.value) {
+          setTelemetry(telData.value);
+        }
+      } catch (err) {
+        setError(err?.message || 'Failed to load run details.');
+        setRun(null);
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [runId],
+  );
+
+  useEffect(() => {
+    fetchRun(false);
+  }, [fetchRun]);
+
+  const handleCancel = useCallback(async () => {
+    if (!run) return;
+    setCancelLoading(true);
+    setCancelError(null);
+    try {
+      await runsApi.cancelRun(run.id);
+      setCancelDialogOpen(false);
+      await fetchRun(true);
+    } catch (err) {
+      setCancelError(err?.message || 'Cancellation request failed.');
+    } finally {
+      setCancelLoading(false);
+    }
+  }, [run, fetchRun]);
+
+  const handleRunUpdate = useCallback(
+    (evt) => {
+      if (!evt) return;
+      const { event_type, to_status } = evt;
+      if (
+        event_type === 'run.completed' ||
+        to_status === 'completed' ||
+        event_type === 'run.failed' ||
+        to_status === 'failed' ||
+        event_type === 'run.cancelled' ||
+        to_status === 'cancelled'
+      ) {
+        // Re-fetch full run data upon terminal transition to load result or error
+        fetchRun(true);
+      }
+    },
+    [fetchRun],
+  );
+
+  const isTerminal = useMemo(() => {
+    return ['completed', 'failed', 'cancelled'].includes(run?.status);
+  }, [run?.status]);
+
+  // Tab definitions
+  const tabs = useMemo(() => {
+    const list = [
+      { id: 'execution', label: 'Execution Timeline', icon: <Activity size={14} /> },
+    ];
+
+    if (run?.command === 'inspect') {
+      list.push({
+        id: 'report',
+        label: 'Inspection Report',
+        icon: <FileSearch size={14} />,
+        count: run.result?.findings ? run.result.findings.length : undefined,
+      });
+    }
+
+    list.push({
+      id: 'telemetry',
+      label: 'Telemetry & Usage',
+      icon: <Database size={14} />,
+    });
+
+    if (run?.status === 'failed' || run?.error) {
+      list.push({
+        id: 'diagnostics',
+        label: 'Failure Diagnostics',
+        icon: <ShieldAlert size={14} />,
+      });
+    }
+
+    return list;
+  }, [run]);
+
+  // ── Loading skeleton ──
+  if (loading) {
+    return (
+      <div className="flex flex-col gap-6 p-6" data-testid="run-detail-loading">
+        <Skeleton className="h-8 w-48" />
+        <Skeleton className="h-24 w-full" />
+        <Skeleton className="h-64 w-full" />
+        <Skeleton className="h-48 w-full" />
+      </div>
+    );
+  }
+
+  // ── Error / Not Found ──
+  if (error || !run) {
+    return (
+      <div className="flex flex-col gap-6 p-6" data-testid="run-detail-error">
+        <Link
+          to="/runs"
+          className="flex items-center gap-1.5 text-xs font-mono text-text-secondary hover:text-text-primary transition-colors w-fit"
+        >
+          <ChevronLeft size={14} />
+          BACK TO RUNS
+        </Link>
+        <Alert variant="danger" title="FAILED TO LOAD RUN">
+          {error || `Run '${runId}' could not be found.`}
+        </Alert>
+        <Button variant="outline" size="sm" onClick={() => fetchRun(false)} className="w-fit">
+          <RefreshCw size={14} className="mr-1.5" />
+          RETRY
+        </Button>
+      </div>
+    );
+  }
+
+  const StatusIcon = STATUS_ICON[run.status] || Clock;
+
+  return (
+    <div className="flex flex-col gap-6 p-4 sm:p-6" data-testid="run-detail-page">
+      {/* ── Breadcrumb ── */}
+      <Link
+        to="/runs"
+        className="flex items-center gap-1.5 text-xs font-mono text-text-secondary hover:text-text-primary transition-colors w-fit"
+        data-testid="back-to-runs"
+      >
+        <ChevronLeft size={14} />
+        RUNS DASHBOARD
+      </Link>
+
+      {/* ── Page Header ── */}
+      <PageHeader
+        title={
+          <div className="flex items-center gap-3 flex-wrap">
+            <StatusIcon
+              size={20}
+              className={
+                run.status === 'completed'
+                  ? 'text-status-success'
+                  : run.status === 'failed'
+                  ? 'text-status-danger'
+                  : run.status === 'running'
+                  ? 'text-accent-primary animate-pulse'
+                  : 'text-text-secondary'
+              }
+            />
+            <span className="font-mono font-bold text-text-primary truncate max-w-xs" title={run.id}>
+              RUN {run.id.slice(0, 8).toUpperCase()}
+            </span>
+            <Badge variant={STATUS_VARIANT[run.status] || 'default'} size="sm">
+              {(run.status || 'unknown').replace(/_/g, ' ').toUpperCase()}
+            </Badge>
+            <Badge variant="cyan" size="sm">
+              <Terminal size={10} className="mr-1" />
+              {(run.command || 'unknown').toUpperCase()}
+            </Badge>
+            {/* Live stream status indicator */}
+            {!isTerminal ? (
+              <span className="inline-flex items-center gap-1 text-[11px] font-mono text-accent-highlight bg-accent-primary/10 border border-accent-primary/30 px-2 py-0.5 rounded">
+                <Radio size={10} className="animate-pulse text-accent-primary" />
+                LIVE SSE
+              </span>
+            ) : (
+              <span className="text-[11px] font-mono text-text-secondary px-2 py-0.5 bg-surface-elevated rounded border border-border">
+                TERMINAL
+              </span>
+            )}
+          </div>
+        }
+        actions={
+          <div className="flex items-center gap-2 flex-wrap">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => fetchRun(true)}
+              disabled={refreshing}
+              aria-label="Refresh run"
+              leftIcon={<RefreshCw size={14} className={refreshing ? 'animate-spin' : ''} />}
+            >
+              {refreshing ? 'Refreshing...' : 'Refresh'}
+            </Button>
+            {run.is_cancellable && (
+              <Button
+                variant="danger"
+                size="sm"
+                onClick={() => setCancelDialogOpen(true)}
+                data-testid="cancel-run-btn"
+                leftIcon={<Ban size={14} />}
+              >
+                Cancel Run
+              </Button>
+            )}
+          </div>
+        }
+      />
+
+      {/* ── Metadata Grid ── */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
+        <MetaCell label="Run ID" value={run.id} icon={Terminal} />
+        <MetaCell label="Duration" value={formatDuration(run.duration_seconds)} icon={Clock} />
+        <MetaCell label="Target Scope" value={run.target_path || '<workspace root>'} icon={Layers} />
+        <MetaCell
+          label="Repository"
+          value={run.repository ? run.repository.full_name : 'Local / Workspace'}
+          icon={FolderGit2}
+        />
+        <MetaCell label="Created At" value={formatTs(run.created_at)} />
+        <MetaCell label="Started At" value={formatTs(run.started_at)} />
+        <MetaCell label="Completed At" value={formatTs(run.completed_at)} />
+        <MetaCell label="Execution Source" value={(run.source || '—').toUpperCase()} />
+        {run.commit_sha && (
+          <MetaCell label="Commit SHA" value={run.commit_sha.slice(0, 8)} />
+        )}
+      </div>
+
+      {/* ── Task Description ── */}
+      {run.task_description && (
+        <div className="p-3.5 bg-surface-elevated border border-border rounded flex flex-col gap-1">
+          <span className="text-[10px] font-mono uppercase tracking-wider text-text-secondary font-bold">
+            Task Instruction / Objective
+          </span>
+          <p className="text-xs font-sans text-text-primary leading-relaxed">
+            {run.task_description}
+          </p>
+        </div>
+      )}
+
+      {/* ── Tabbed View ── */}
+      <div className="flex flex-col gap-4">
+        <Tabs tabs={tabs} activeTab={activeTab} onChange={setActiveTab} />
+
+        {/* Tab 1: Execution & Observability Timeline */}
+        {activeTab === 'execution' && (
+          <div className="flex flex-col gap-4" data-testid="tab-content-execution">
+            <RunObservabilityPanel run={run} onRunUpdate={handleRunUpdate} />
+          </div>
+        )}
+
+        {/* Tab 2: Inspection Report Viewer */}
+        {activeTab === 'report' && (
+          <div className="flex flex-col gap-4" data-testid="tab-content-report">
+            {run.result ? (
+              <InspectionReportViewer
+                report={run.result}
+                repository={run.repository}
+                commitSha={run.commit_sha}
+                runId={run.id}
+              />
+            ) : (
+              <div className="p-8 border border-dashed border-border rounded text-center bg-bg-secondary">
+                <FileSearch size={24} className="mx-auto text-text-secondary mb-2" />
+                <h4 className="font-mono text-sm font-bold text-text-primary uppercase mb-1">
+                  REPORT NOT READY
+                </h4>
+                <p className="text-xs font-mono text-text-secondary">
+                  {isTerminal
+                    ? 'No inspection deliverables were generated by this run.'
+                    : 'The inspection workflow is currently executing. Results will populate upon completion.'}
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Tab 3: Detailed Telemetry & Usage */}
+        {activeTab === 'telemetry' && (
+          <div className="flex flex-col gap-5" data-testid="tab-content-telemetry">
+            {/* Tokens & Models Card */}
+            <div className="p-5 bg-surface-elevated border border-border rounded flex flex-col gap-4">
+              <span className="text-xs font-mono font-bold uppercase tracking-wider text-text-secondary">
+                LLM Token Usage & Model Metadata
+              </span>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="p-3 bg-bg-secondary border border-border rounded flex flex-col gap-1">
+                  <span className="text-[11px] font-mono text-text-secondary">TOTAL TOKENS</span>
+                  <span className="text-xl font-mono font-bold text-accent-highlight">
+                    {(telemetry?.total_tokens ?? 0).toLocaleString()}
+                  </span>
+                </div>
+                <div className="p-3 bg-bg-secondary border border-border rounded flex flex-col gap-1">
+                  <span className="text-[11px] font-mono text-text-secondary">PROMPT TOKENS</span>
+                  <span className="text-xl font-mono font-bold text-text-primary">
+                    {(telemetry?.prompt_tokens ?? 0).toLocaleString()}
+                  </span>
+                </div>
+                <div className="p-3 bg-bg-secondary border border-border rounded flex flex-col gap-1">
+                  <span className="text-[11px] font-mono text-text-secondary">COMPLETION TOKENS</span>
+                  <span className="text-xl font-mono font-bold text-accent-secondary">
+                    {(telemetry?.completion_tokens ?? 0).toLocaleString()}
+                  </span>
+                </div>
+              </div>
+
+              {telemetry?.models_used?.length > 0 && (
+                <div className="flex items-center gap-2 text-xs font-mono pt-1">
+                  <span className="text-text-secondary">Models Employed:</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {telemetry.models_used.map((m, i) => (
+                      <Badge key={i} variant="cyan" size="sm">{m}</Badge>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Stage Timing Breakdown */}
+            {telemetry?.stages && telemetry.stages.length > 0 && (
+              <div className="p-5 bg-surface-elevated border border-border rounded flex flex-col gap-3">
+                <span className="text-xs font-mono font-bold uppercase tracking-wider text-text-secondary">
+                  Workflow Stage Execution Durations
+                </span>
+                <div className="divide-y divide-border border border-border rounded overflow-hidden">
+                  {telemetry.stages.map((st, i) => (
+                    <div key={i} className="p-2.5 bg-bg-secondary flex items-center justify-between text-xs font-mono">
+                      <div className="flex items-center gap-2">
+                        <span className="text-accent-primary font-bold">{st.stage || `Stage ${i + 1}`}</span>
+                        {st.node && <span className="text-text-secondary">({st.node})</span>}
+                      </div>
+                      <span className="text-text-primary font-semibold">
+                        {st.duration_ms ? `${(st.duration_ms / 1000).toFixed(2)}s` : '—'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Transparent Cost Notice */}
+            <div className="p-4 bg-bg-secondary border border-border rounded flex items-start gap-3 text-xs font-mono text-text-secondary">
+              <HelpCircle size={15} className="text-accent-secondary shrink-0 mt-0.5" />
+              <div className="flex flex-col gap-1">
+                <span className="font-bold text-text-primary uppercase">Monetary Cost Policy</span>
+                <p className="leading-relaxed">
+                  Monetary cost calculation is disabled because upstream AI provider interfaces do not supply verified billing rates in real-time execution payloads. Token metrics above reflect authoritative backend usage counts.
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Tab 4: Failure & Diagnostics */}
+        {activeTab === 'diagnostics' && (
+          <div className="flex flex-col gap-4" data-testid="tab-content-diagnostics">
+            <Alert variant="danger" title="AGENT RUN FAILURE DIAGNOSTICS">
+              <div className="flex flex-col gap-2 mt-1">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-mono font-bold text-text-primary uppercase">ERROR CODE:</span>
+                  <Badge variant="red" size="sm">
+                    {run.error?.code || 'EXECUTION_FAILURE'}
+                  </Badge>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <span className="text-xs font-mono font-bold text-text-primary uppercase">DIAGNOSTIC MESSAGE:</span>
+                  <pre className="text-xs font-mono text-status-danger bg-bg-primary p-3 rounded border border-border overflow-x-auto whitespace-pre-wrap">
+                    {typeof run.error === 'string'
+                      ? run.error
+                      : run.error?.message || JSON.stringify(run.error, null, 2) || 'Execution terminated unexpectedly.'}
+                  </pre>
+                </div>
+              </div>
+            </Alert>
+
+            {/* Diagnostic Advice */}
+            <div className="p-4 bg-surface-elevated border border-border rounded flex flex-col gap-3">
+              <span className="text-xs font-mono font-bold uppercase tracking-wider text-text-secondary">
+                Recommended Troubleshooting Actions
+              </span>
+              <ul className="flex flex-col gap-2 text-xs font-sans text-text-primary">
+                <li className="flex items-start gap-2">
+                  <span className="text-accent-primary font-bold font-mono">1.</span>
+                  <span>Inspect the real-time event log on the <strong>Execution Timeline</strong> tab to review the last executed node and warnings.</span>
+                </li>
+                <li className="flex items-start gap-2">
+                  <span className="text-accent-primary font-bold font-mono">2.</span>
+                  <span>Verify that target repository paths exist and do not violate path traversal constraints.</span>
+                </li>
+                <li className="flex items-start gap-2">
+                  <span className="text-accent-primary font-bold font-mono">3.</span>
+                  <span>If testing locally via CLI, verify valid credentials via <code>nex auth whoami</code>.</span>
+                </li>
+              </ul>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* ── Cancel Confirmation Dialog ── */}
+      <ConfirmDialog
+        isOpen={cancelDialogOpen}
+        title="CANCEL AGENT RUN?"
+        description={`This will request immediate cancellation of run '${run.id.slice(0, 8)}'. The run will be stopped safely at the next checkpoint.`}
+        confirmText={cancelLoading ? 'CANCELLING...' : 'YES, CANCEL RUN'}
+        variant="danger"
+        onConfirm={handleCancel}
+        onClose={() => {
+          setCancelDialogOpen(false);
+          setCancelError(null);
+        }}
+        isLoading={cancelLoading}
+      />
+    </div>
+  );
+}
+
+export default RunDetailPage;

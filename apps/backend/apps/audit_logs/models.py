@@ -62,6 +62,14 @@ class SecurityAuditEvent(BaseModel):
             "github_pull_request_synced",
             "GitHub Pull Request Synced",
         )
+        AGENT_RUN_CREATED = (
+            "agent_run_created",
+            "Agent Run Created",
+        )
+        AGENT_RUN_CANCELLED = (
+            "agent_run_cancelled",
+            "Agent Run Cancelled",
+        )
 
     event_type = models.CharField(
         max_length=64,

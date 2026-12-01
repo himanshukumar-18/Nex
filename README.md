@@ -2,7 +2,7 @@
 
 NEX is a proprietary, full-stack AI software engineering platform that helps developers understand, modify, test, review, and ship code through intelligent automation.
 
-> **Project status: Step 11 Completed & Frontend Fully Integrated.** Unified identity system powered by Firebase Authentication across React, Django, and CLI. Step 11 adds complete local Git repository inspection (`nex git *`), production-grade GitHub App authorization (`nex auth github`), comprehensive repository discovery, pagination, PostgreSQL persistence with safe tombstoning, REST API (`/api/v1/repositories/`), safe Git mutations, Pull Request automation (`nex pr`), and end-to-end React frontend integration (`frontend/src/`). Combined platform automated test coverage: **490/490 verified tests passing** (195 Django backend + 34 FastAPI agent-runtime + 125 React frontend + 136 Python CLI). All Docker services operational and healthy.
+> **Project status: Step 15 RAG & pgvector Hybrid Retrieval Completed & Fully Verified.** NEX extends its Repository Intelligence architecture with production-grade hybrid retrieval built on PostgreSQL 17 + pgvector, PostgreSQL full-text search (GIN), OpenAI embeddings, and LangGraph workflows. Highlights include: pgvector cosine similarity search (`CosineDistance` on `CodeChunk.embedding` with `HnswIndex vector_cosine_ops`); PostgreSQL FTS (`SearchVector`/`SearchQuery`/`SearchRank` + `GinIndex`) and exact identifier/path scoring combined via **Reciprocal Rank Fusion (`RRF k=60`)**; hardened centralized `LLMProvider` embeddings (`text-embedding-3-small`, 1536 dims, batching, empty-content handling, bounded exponential-backoff retries on transient errors, fast-fail on auth/config errors); incremental chunk-hash embedding reuse & missing-embedding backfill with `inventory_complete` deletion protection; internal runtime `/embed-query/` and Django `/api/v1/internal/repositories/<id>/search/` (`HasInternalServiceKey` + `run_id` ownership verification) with Nginx public block (`403`) on `/api/v1/internal/`; reusable LangGraph `retriever.py` + `InspectWorkflow` RAG evidence (`RAG-001`, `<untrusted_file_content>` injection escaping, explicit degradation reporting); CLI `nex repo search --mode hybrid|semantic|lexical`; and React Web Dashboard Intelligence & RAG search in `ProjectsPage.jsx`. Combined platform automated test coverage: **872 verified tests passing** (345 Django backend + 176 FastAPI agent-runtime [2 opt-in external live-OpenAI skipped] + 190 Python CLI + 161 React frontend across 27 files). Zero MyPy type errors (56 CLI files, 46 agent-runtime files), zero Ruff errors across modified Step 15 files, and clean Vite production build. All 6 Docker services healthy and operational.
 
 ---
 
@@ -22,7 +22,8 @@ NEX is a proprietary, full-stack AI software engineering platform that helps dev
 |---|---|---|
 | Backend API | Django + Django REST Framework | 5.2.3 / 3.16.0 |
 | AI Agent Runtime | FastAPI + uvicorn | 0.115.14 / 0.34.3 |
-| Agent Orchestration | LangGraph | Planned |
+| Agent Orchestration | LangGraph + Checkpoint Postgres | 0.3.34 / 2.0.19 |
+| LLM Boundary | LangChain Core / Providers | 0.3.77 (OpenAI/Anthropic/Mock) |
 | Web Frontend | React 18 + Vite 6 + Tailwind CSS | 18.3.1 / 6.2.0 |
 | Frontend State | Redux Toolkit | 2.6.0 |
 | CLI | Python | ≥ 3.12 |
@@ -54,13 +55,18 @@ NEX is a proprietary, full-stack AI software engineering platform that helps dev
 - **Nginx** is the sole public entry point. Agent-runtime is not proxied publicly.
 - **`internal: true`** network keeps PostgreSQL and Redis isolated with zero internet access.
 - **`egress`** network provides agent-runtime with outbound internet for AI provider calls.
-- **FastAPI Agent Runtime (Step 6A & 6F)**: Dedicated internal AI execution runtime with async lifespan connection pooling (Redis DB 1 and backend HTTP client), centralized error envelopes, `X-Correlation-Id` tracking, dynamic streaming request size bounding (413), and decoupled `/health` (liveness) and `/health/ready` (readiness) probes.
+- **FastAPI Agent Runtime (Step 6A, Phase 2 & Phase 3)**: Dedicated internal AI execution runtime with async lifespan connection pooling (Redis DB 1, backend HTTP client, and PostgreSQL checkpoint connection), centralized error envelopes, `X-Correlation-Id` tracking, dynamic streaming request size bounding (413), and decoupled `/health` (liveness) and `/health/ready` (readiness) probes.
+- **Agent Run Management & Execution Coordination (Phase 1 & Phase 2)**: Authoritative lifecycle engine in Django (`apps.agent_runs`) connected to the FastAPI Agent Execution Coordinator (`apps.agent-runtime`). Persistent `AgentRun` and `AgentRunEvent` models, atomic Redis DB 1 distributed execution claims (`acquire_claim.lua`, `renew_claim.lua`, `release_claim.lua`), owner-token fencing, background lease renewals (15s), bounded timeouts, cooperative cancellation events, and mutual secret auth.
+- **LangGraph Workflow Engine & `nex inspect` Intelligence Workflow (Phase 3 & Phase 4)**: Provider-independent intelligence execution runtime inside FastAPI (`apps.agent-runtime/app/agents/`). Features shared typed `AgentState` with append-only message reducers, stateless `NexGraphFactory` for compiling StateGraph pipelines, `BaseNode` interface with cooperative cancellation checks, async PostgreSQL checkpointing via `langgraph-checkpoint-postgres` (persisting to `langgraph_` tables in `nex` database), provider-independent `LLMProvider` boundary with `SecretStr` credentials, and `LangGraphWorkflow` adapter connecting graph execution directly into the coordinator lifecycle. Phase 4 powers the `nex inspect` workflow via a 12-node pipeline (`InspectWorkflow`), deterministic technology detection (`detect_technologies_from_context`), evidence verification, maintainability scoring, schema v1.0.0 validation (`InspectionReport`), and CLI integration with `--path`, `--dry-run`, and `--json`.
+- **Events, Streaming & Observability Infrastructure (Phase 5)**: Real-time, durable event pipeline across PostgreSQL, Redis, FastAPI, Django, Nginx, CLI, and React. Monotonic sequential event numbering per run with `select_for_update()`, atomic event batch ingestion (`POST /api/v1/internal/agent-runs/{id}/events/`), Redis Pub/Sub broadcast on transaction commit (`on_commit`), unbuffered authenticated SSE streaming (`GET /api/v1/agent-runs/{id}/events/stream/`) with single-use tickets (`POST /api/v1/agent-runs/{id}/events/ticket/`), 15s keep-alive heartbeats, and client resumption via `Last-Event-ID`. FastAPI runtime callbacks record LLM usage metrics (prompt, completion, total tokens), node durations, and warnings. Real-time observability surfaced in both the CLI (`nex runs events <run-id> [-f]` and live stepper during `nex inspect`) and the React Web Dashboard (12-stage visual pipeline stepper, telemetry bar, and searchable real-time log viewer).
+- **CLI and Frontend Agent Execution Integration (Phase 6)**: End-to-end integration across both developer entry points. The CLI supports rich run inspection (`nex runs list [--status/--command]`, `nex runs show <id>`, `nex runs cancel <id>`), while the web dashboard provides dedicated run detail navigation at `/runs/:runId`, embedding live execution observability (`RunObservabilityPanel`) and structured AI engineering inspection deliverables (`InspectionReportViewer`). Full cross-interface consistency ensures runs dispatched from the CLI are immediately viewable, monitorable, and cancellable in the browser, and vice versa.
 - **Inter-Service Communication (Step 6F)**: Resilient communication between Django and FastAPI via dedicated `AgentRuntimeClient` (thread-safe connection pooling, explicit timeout matrix, safe idempotent GET retries, zero non-idempotent retries, SSRF defense) and constant-time mutual secret authentication (`InternalServiceAuthMiddleware` with zero-downtime key rotation).
 - **Database Connection Management**: Persistent connections (`CONN_MAX_AGE=60`), connection health checks, and connection-level statement timeouts (`statement_timeout=30s`, `lock_timeout=10s`) prevent denial of service and runaway locks.
 - **Abstract Base Models**: All future models inherit from `apps.core.models.BaseModel` (UUIDv4 primary keys and automated timestamp auditing).
 - **Distributed Rate Limiting**: Redis-backed sliding-window counter using atomic Lua scripts (O(1) memory, privacy-masked client identifiers, configurable fail-open policy).
 - **Centralized Exception Handling & Tracing**: All API errors conform to a unified JSON envelope (`error`, `message`, `detail`), and every request is tracked across workers with a UUID4 `X-Correlation-Id`.
-- **Automated Test Coverage**: **315 verified tests passing across the stack** (139 Django backend tests + 34 FastAPI agent-runtime tests + 83 React frontend tests + 59 Python CLI tests), plus live inter-container integration verified.
+- **Repository Intelligence & Hybrid RAG Retrieval (Step 14 & Step 15)**: AST/lexical parsing (`Python`, `JS/TS`, `Go`), dependency graph resolution with Tarjan cycle detection, persistent PostgreSQL + pgvector indexing (`RepositoryIndex`, `IndexedFile`, `CodeSymbol`, `CodeDependency`, `CodeChunk`), chunk-hash embedding reuse & backfill, pgvector cosine similarity + PostgreSQL FTS (`GinIndex`) fused via Reciprocal Rank Fusion (`RRF k=60`), explicit degradation reporting, and bounded `<untrusted_file_content>` RAG context injection into LangGraph `InspectWorkflow`.
+- **Automated Test Coverage**: **872 verified tests passing across the stack** (345 Django backend + 176 FastAPI agent-runtime [2 opt-in live OpenAI skipped] + 190 Python CLI + 161 React frontend tests), plus live PostgreSQL pgvector HNSW/GIN + Nginx internal block + backend-runtime integration verified.
 
 See [DIRECTORY.md](DIRECTORY.md) for detailed architecture, security decisions, and verification records.
 
@@ -195,8 +201,18 @@ The `nex` executable is installed via standard Python packaging (`pyproject.toml
 ./.venv/bin/nex git inspect                      # Complete repository health audit and diagnostic
 
 # Inspect historical agent execution runs from Django backend
-./.venv/bin/nex runs list
-./.venv/bin/nex runs get <run-uuid>
+./.venv/bin/nex runs list                             # List recent task runs
+./.venv/bin/nex runs list --status running           # Filter runs by status
+./.venv/bin/nex runs list --command inspect          # Filter runs by command
+./.venv/bin/nex runs show <run-uuid>                 # Rich run detail with telemetry, events, and report
+./.venv/bin/nex runs cancel <run-uuid>               # Cancel active or queued run
+./.venv/bin/nex runs get <run-uuid>                  # Raw run attributes dump
+
+# Live event streaming and real-time observability (Phase 5)
+./.venv/bin/nex runs events <run-uuid>                 # List historical events for run
+./.venv/bin/nex runs events <run-uuid> -f              # Follow / live stream events via SSE in real time
+./.venv/bin/nex runs events <run-uuid> --after-seq 5   # Stream events starting after sequence #5
+./.venv/bin/nex runs events <run-uuid> --limit 50      # Limit historical events retrieved
 
 # Inspect and manage authorized GitHub App installations (Step 11 Phase 2)
 ./.venv/bin/nex auth github                      # Display connected GitHub account and installations
@@ -210,6 +226,14 @@ The `nex` executable is installed via standard Python packaging (`pyproject.toml
 ./.venv/bin/nex repos list --json                # Machine-readable JSON repository list
 ./.venv/bin/nex repos sync                       # Trigger manual sync across active installations
 ./.venv/bin/nex repos show <owner/repo>          # Display repository details, clone URLs, and metadata
+
+# Repository Intelligence & Hybrid RAG retrieval (Step 14 & Step 15)
+./.venv/bin/nex repo index [--path PATH] [--reindex]               # Incremental AST, dependency & pgvector indexing
+./.venv/bin/nex repo status [--path PATH] [--repo ID]              # Inspect index generation & vector coverage
+./.venv/bin/nex repo search "<query>" [--mode hybrid|semantic|lexical] [--symbol-type KIND] [--dependencies]
+./.venv/bin/nex repo symbols [--path PATH] [--name NAME] [--kind KIND]
+./.venv/bin/nex repo deps [--path PATH] [--internal-only]          # Inspect module imports & cycle warnings
+./.venv/bin/nex repo impact <file_or_symbol> [--depth 3]           # Compute downstream blast radius
 
 # Safe Git operations with approval policy & stale-plan detection (Step 11 Phase 4)
 ./.venv/bin/nex git branch list                  # List local and remote branches
@@ -227,7 +251,7 @@ The `nex` executable is installed via standard Python packaging (`pyproject.toml
 ./.venv/bin/nex pr list [--state open|all]       # List repository pull requests with status badges
 ./.venv/bin/nex pr view <number> [--sync]        # Inspect PR details and sync live GitHub status
 
-# Run CLI automated unit and integration test suite (136 tests)
+# Run CLI automated unit and integration test suite (190 tests)
 ./.venv/bin/pytest cli/tests/
 
 # Run CLI linting and type checking
@@ -310,6 +334,81 @@ docker compose logs -f backend
 
 ---
 
+## Agent Run Management & Execution Coordinator (Phase 1 & 2)
+
+NEX implements a centralized, persistent Agent Run Management System in Django (`apps.agent_runs`) connected to a production-grade Agent Execution Coordinator in FastAPI (`apps.agent-runtime`) to orchestrate AI agent workflows (`inspect`, `review`, `fix`, `test`, `security`).
+
+### Architectural Boundaries
+
+- **Django Core is Authoritative**: Django persists and controls all `AgentRun` and `AgentRunEvent` records, enforcing IDOR isolation, permission checks, state machine transitions, concurrency safety (`select_for_update`), and security audit trails (`SecurityAuditEvent`).
+- **FastAPI Execution Coordinator (Phase 2)**: FastAPI coordinates background workflow tasks, leases, cooperative cancellation, timeouts, and reports status transitions (`running`, `completed`, `failed`, `cancelled`) back to Django.
+- **Distributed Claims & Fencing**: Redis DB 1 atomic Lua scripts (`acquire_claim.lua`, `renew_claim.lua`, `release_claim.lua`) guarantee distributed single-execution semantics, preventing duplicate dispatch, race conditions, or stale worker overwrites. Fencing tokens and owner verification protect active claims with a 15-second renewal cycle.
+- **Provider-Independent Workflow Contracts**: Workflows implement `BaseWorkflow` and receive `WorkflowContext` with cooperative `cancellation_event`. Unregistered workflows safely return HTTP 501 `WORKFLOW_NOT_IMPLEMENTED` without emitting fake production analysis (Phase 3 LangGraph foundation).
+- **Task ID Canonical Mapping**: `AgentRun.id` (UUIDv4) is the canonical identifier used across the platform and passed to FastAPI during execution.
+
+### Lifecycle State Machine
+
+```
+  [ queued ] ──────────────────────────────────────────┐
+      │                                                │
+      ▼                                                ▼
+  [ running ] ──────► [ waiting_approval ]       [ cancelled ]
+      │       ◄─────┘         │                  (terminal)
+      ├───────────────────────┤                        ▲
+      │                       └────────────────────────┤
+      ▼                                                │
+  [ completed ]                                        │
+  (terminal)                                           │
+      ▲                                                │
+      │                                                │
+  [ failed ] ──────────────────────────────────────────┘
+  (terminal)
+```
+
+| Source State | Permitted Destination States | Notes |
+|---|---|---|
+| `queued` | `running`, `cancelled` | Dispatched to FastAPI runtime via `POST /api/v1/agent-runs/<id>/dispatch/` |
+| `running` | `completed`, `failed`, `waiting_approval`, `cancelled` | Transitioned during active agent execution |
+| `waiting_approval` | `running`, `cancelled` | Human-in-the-loop approval gate |
+| `completed` | *None* | Terminal state; cancellation rejected with HTTP 409 |
+| `failed` | *None* | Terminal state; cancellation rejected with HTTP 409 |
+| `cancelled` | *None* | Terminal state; cancel is idempotent (returns existing record) |
+
+### REST & Internal API Endpoints
+
+#### User-Facing Endpoints (`/api/v1/agent-runs/`)
+Requires authentication (`Bearer <firebase_token>` or API key):
+
+| Method | Endpoint | Description | Rate Limit |
+|---|---|---|---|
+| `GET` | `/api/v1/agent-runs/` | List user's runs with `NexCursorPagination` (`status`, `command` query filters) | Authenticated (120/min) |
+| `GET` | `/api/v1/agent-runs/metrics/` | Aggregate status metrics counts (`total`, `running`, `completed`, `failed`, `cancelled`, `queued`) | Authenticated (120/min) |
+| `POST` | `/api/v1/agent-runs/` | Create a new run (`auto_dispatch`, `command`, `task_description`, `target_path`, `config`) | Authenticated (120/min) |
+| `GET` | `/api/v1/agent-runs/<id>/` | Retrieve run details, duration, result/error payloads, and complete event timeline | Authenticated (120/min) |
+| `POST` | `/api/v1/agent-runs/<id>/cancel/` | Idempotently cancel run; signals active runtime worker and records audit log | Authenticated (120/min) |
+| `POST` | `/api/v1/agent-runs/<id>/dispatch/` | Dispatch a queued run to the FastAPI execution coordinator | Authenticated (120/min) |
+
+#### Internal Execution Endpoints (`/api/v1/internal/`)
+Protected by mutual shared secret (`X-Internal-Service-Key`):
+
+| Method | Service | Endpoint | Description |
+|---|---|---|---|
+| `POST` | Agent Runtime | `/api/v1/internal/agent-runs/{id}/execute/` | Dispatch execution, acquire Redis claim, spawn background task (202 Accepted) |
+| `GET` | Agent Runtime | `/api/v1/internal/agent-runs/{id}/status/` | Query active execution claim telemetry or terminal state |
+| `POST` | Agent Runtime | `/api/v1/internal/agent-runs/{id}/cancel/` | Deliver cooperative cancellation signal to active worker |
+| `POST` | Django Backend | `/api/v1/internal/agent-runs/<id>/lifecycle/` | Update run status, persist `result` or `error` JSON, record timeline event |
+
+### Security & Validation
+
+- **Strict IDOR Protection**: Runs and events are scoped strictly to `request.user.id`. Access to another user's run returns HTTP 404.
+- **Internal Service Key Authentication**: Inter-service endpoints verify `X-Internal-Service-Key` using constant-time string comparison (`secrets.compare_digest`) with fallback secret support for zero-downtime rotation.
+- **Fail-Closed Distributed Claims**: If Redis DB 1 is unreachable, claim acquisition immediately fails closed (HTTP 503) to guarantee runs are never executed concurrently without coordination.
+- **Path Traversal Defense**: `target_path` is sanitized to reject absolute paths and parent directory traversals (`..`).
+- **Config Payload Bounding**: Configuration dictionaries are capped at 64 KB to prevent JSON denial-of-service.
+- **Audit Logging**: All run creations (`AGENT_RUN_CREATED`) and cancellations (`AGENT_RUN_CANCELLED`) are recorded in `SecurityAuditEvent` with correlation IDs and client IP metadata.
+
+---
+
 ## Production Deployment
 
 > **TLS notice:** Production deployments require a TLS-terminating load balancer or Nginx SSL certificates. See [`infrastructure/nginx/README.md`](infrastructure/nginx/README.md).
@@ -336,6 +435,62 @@ docker compose -f docker-compose.prod.yml up -d
 # 3. Apply migrations via one-off container
 docker compose -f docker-compose.prod.yml run --rm --no-deps backend python manage.py migrate
 ```
+
+---
+
+## Production Operations Runbook
+
+### 1. Service Lifecycle Management
+
+- **Start production stack**: `docker compose -f docker-compose.prod.yml up -d`
+- **Graceful shutdown**: `docker compose -f docker-compose.prod.yml stop -t 30` (allows 30 seconds for active LLM workflows and SSE streams to complete or save checkpoints).
+- **Restart specific service**: `docker compose -f docker-compose.prod.yml restart backend`
+- **View aggregated structured logs**: `docker compose -f docker-compose.prod.yml logs -f --tail=100`
+
+### 2. Database Backup & Disaster Recovery
+
+- **Full PostgreSQL backup (schema + data + pgvector)**:
+  ```bash
+  docker compose -f docker-compose.prod.yml exec -T postgres pg_dump -U nex -Fc nex > nex_backup_$(date +%Y%m%d_%H%M%S).dump
+  ```
+- **Restore from dump file**:
+  ```bash
+  docker compose -f docker-compose.prod.yml exec -T postgres pg_restore -U nex -d nex --clean --if-exists < nex_backup_YYYYMMDD_HHMMSS.dump
+  ```
+- **Automated point-in-time recovery (PITR)**: Configure PostgreSQL WAL archiving to durable object storage (e.g., S3/GCS) in high-availability environments.
+
+### 3. Zero-Downtime Secret & Key Rotation
+
+NEX supports dual-key rotation for internal service authentication between the Django Backend and FastAPI Agent Runtime:
+1. Generate new 64-character hex secret: `openssl rand -hex 32`.
+2. Set `INTERNAL_SERVICE_SECRET_FALLBACK` to the existing primary key in both services.
+3. Set `INTERNAL_SERVICE_SECRET` to the new key in both services.
+4. Deploy or rolling-restart the services.
+5. Once all services are running with the new primary key, clear `INTERNAL_SERVICE_SECRET_FALLBACK`.
+
+### 4. Event & Checkpoint Retention Policy
+
+- **AgentRunEvent pruning**: Runs and their corresponding event history can be retained based on compliance needs (default recommended: 90 days).
+  ```bash
+  docker compose exec backend python manage.py shell -c "
+  from datetime import timedelta; from django.utils import timezone; from apps.agent_runs.models import AgentRun
+  cutoff = timezone.now() - timedelta(days=90)
+  AgentRun.objects.filter(created_at__lt=cutoff, status__in=['completed', 'failed', 'cancelled']).delete()
+  "
+  ```
+  *(Cascade deletes automatically prune associated `AgentRunEvent` and `AgentRunContext` records).*
+- **LangGraph Checkpoint maintenance**: LangGraph checkpointer tables (`langgraph_checkpoints`, `langgraph_writes`) retain intermediate node state for active and completed runs. For terminal runs older than 30 days, checkpoints may be vacuumed or purged.
+
+### 5. Health Probe & Monitoring Matrix
+
+| Service | Endpoint | Protocol | Auth | Expected Response | Probe Type |
+|---|---|---|---|---|---|
+| Nginx | `/nginx-health` | HTTP GET | None | `{"status":"ok"}` | Liveness |
+| Django Backend | `/health/` | HTTP GET | None | `{"status":"ok"}` | Liveness |
+| Django Backend | `/health/ready/` | HTTP GET | None | `{"status":"ready","database":"connected"}` | Readiness |
+| Agent Runtime | `/health` | HTTP GET | None | `{"status":"ok","service":"agent-runtime"}` | Liveness |
+| Agent Runtime | `/health/ready` | HTTP GET | `X-Internal-Service-Key` | `{"status":"ready","service":"agent-runtime","components":{"redis":"ok","backend":"ok"}}` | Readiness |
+| React Frontend | `/` | HTTP GET | None | HTTP 200 (HTML) | Liveness |
 
 ---
 

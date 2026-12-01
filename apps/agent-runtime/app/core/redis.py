@@ -7,17 +7,17 @@ Never exposes credentials in logs.
 """
 
 import logging
-from typing import AsyncIterator, Optional
-import redis.asyncio as aioredis
-from redis.exceptions import RedisError
+from collections.abc import AsyncIterator
 
+import redis.asyncio as aioredis
 from app.core.config import settings
+from redis.exceptions import RedisError
 
 logger = logging.getLogger("agent_runtime.redis")
 
 # Module-level connection pool and client reference
-_redis_pool: Optional[aioredis.ConnectionPool] = None
-_redis_client: Optional[aioredis.Redis] = None
+_redis_pool: aioredis.ConnectionPool | None = None
+_redis_client: aioredis.Redis | None = None
 
 
 async def init_redis_pool() -> aioredis.Redis:
@@ -81,6 +81,17 @@ async def check_redis_health() -> bool:
     except Exception as exc:
         logger.warning("Redis health check failed: %s", exc)
         return False
+
+
+async def get_redis_client() -> aioredis.Redis:
+    """
+    Direct accessor for the active async Redis client instance.
+    Initializes pool if not yet initialized.
+    """
+    global _redis_client
+    if _redis_client is None:
+        return await init_redis_pool()
+    return _redis_client
 
 
 async def get_redis() -> AsyncIterator[aioredis.Redis]:

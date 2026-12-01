@@ -7,7 +7,8 @@ Validates Section 2.F requirements:
   - Rejects oversized streamed requests immediately with HTTP 413.
 """
 
-from typing import AsyncIterator
+from collections.abc import AsyncIterator
+
 import httpx
 import pytest
 

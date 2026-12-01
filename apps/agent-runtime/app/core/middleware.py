@@ -12,13 +12,13 @@ import logging
 import re
 import time
 import uuid
-from typing import Any, Callable
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from typing import Any
 
 from app.core.config import settings
 from app.core.logging import correlation_id_ctx, get_correlation_id
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 
 logger = logging.getLogger("agent_runtime.middleware")
 
@@ -44,7 +44,7 @@ class CorrelationIdMiddleware(BaseHTTPMiddleware):
     Also measures request latency and attaches X-Process-Time-Ms.
     """
 
-    async def dispatch(self, request: Request, call_next: Callable[[Request], Response]) -> Response:
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         incoming_id = request.headers.get(CORRELATION_ID_HEADER)
         correlation_id = validate_or_generate_correlation_id(incoming_id)
 
@@ -73,7 +73,7 @@ class RequestBodyLimitMiddleware(BaseHTTPMiddleware):
         super().__init__(app)
         self.max_bytes = max_bytes
 
-    async def dispatch(self, request: Request, call_next: Callable[[Request], Response]) -> Response:
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         # 1. Fast-path Content-Length header validation
         content_length_raw = request.headers.get("content-length")
         if content_length_raw:

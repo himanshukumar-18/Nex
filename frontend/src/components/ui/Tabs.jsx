@@ -3,12 +3,14 @@ import { cn } from '@/lib/utils';
 
 export function Tabs({ tabs = [], activeTab, onChange, className }) {
   return (
-    <div className={cn('border-b border-border flex items-center gap-1 overflow-x-auto', className)}>
+    <div role="tablist" className={cn('border-b border-border flex items-center gap-1 overflow-x-auto', className)}>
       {tabs.map((tab) => {
         const isActive = activeTab === tab.id;
         return (
           <button
             key={tab.id}
+            role="tab"
+            aria-selected={isActive}
             type="button"
             onClick={() => onChange?.(tab.id)}
             className={cn(

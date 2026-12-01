@@ -11,12 +11,49 @@ uvicorn[standard]==0.34.3
 # Settings management
 pydantic-settings==2.10.1
 
+# Pydantic v2 (required by LangGraph 0.3; pin for stability)
+pydantic==2.11.4
+
 # HTTP client (inter-service communication with Django backend)
 httpx==0.28.1
 
 # Redis async client
 redis==5.2.1
 
+# ---------------------------------------------------------------------------
+# Phase 3 — LangGraph Workflow Engine
+# ---------------------------------------------------------------------------
+
+# Graph execution engine (Python 3.12 compatible, 0.3.x stable line)
+langgraph==0.3.34
+
+# Async PostgreSQL checkpointer for LangGraph (uses same nex DB, langgraph_ prefix)
+langgraph-checkpoint-postgres==2.0.19
+
+# LangChain core contracts (required by LangGraph 0.3; Pydantic v2 compliant)
+langchain-core==0.3.77
+
+# LLM provider integrations (provider-independent boundary; selection via config)
+langchain-openai==0.3.14
+langchain-anthropic==0.3.15
+
+# Async PostgreSQL driver for checkpointer (binary wheels — no gcc required in Docker)
+psycopg[binary,pool]==3.2.6
+
+# PostgreSQL vector extension integration for semantic retrieval & embeddings
+pgvector==0.3.6
+
+# Async helpers (pulled transitively by LangGraph; pin for reproducibility)
+anyio==4.9.0
+
+# ---------------------------------------------------------------------------
 # Testing harness
+# ---------------------------------------------------------------------------
 pytest==8.3.5
 pytest-asyncio==0.25.3
+
+# ---------------------------------------------------------------------------
+# Code quality (dev + CI; also run inside Docker exec for quality gates)
+# ---------------------------------------------------------------------------
+ruff==0.11.8
+mypy==1.15.0

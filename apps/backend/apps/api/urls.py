@@ -18,5 +18,8 @@ app_name = "api_v1"
 urlpatterns: list = [
     path("auth/", include("apps.accounts.urls", namespace="accounts")),
     path("repositories/", include("apps.repositories.urls", namespace="repositories")),
+    path("agent-runs/", include("apps.agent_runs.urls", namespace="agent_runs")),
+    path("internal/agent-runs/", include("apps.agent_runs.internal_urls", namespace="internal_agent_runs")),
+    path("internal/repositories/", include("apps.repositories.internal_urls", namespace="internal_repositories")),
 ]
 

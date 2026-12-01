@@ -42,8 +42,11 @@ Never rely solely on queryset filtering.
 
 from __future__ import annotations
 
+import secrets
 from typing import TYPE_CHECKING
 
+from django.conf import settings
+from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.permissions import SAFE_METHODS, BasePermission
 from rest_framework.request import Request
 
@@ -86,3 +89,34 @@ class IsReadOnly(BasePermission):
 
     def has_permission(self, request: Request, view: APIView) -> bool:
         return request.method in SAFE_METHODS
+
+
+class HasInternalServiceKey(BasePermission):
+    """
+    Permit requests authenticated with the pre-shared internal service secret.
+    Used for machine-to-machine communication (FastAPI -> Django).
+    """
+
+    message = "Valid internal service credentials are required."
+
+    def has_permission(self, request: Request, view: APIView) -> bool:
+        auth_header = request.headers.get("X-Internal-Service-Key", "")
+        if not auth_header:
+            auth_val = request.headers.get("Authorization", "")
+            if auth_val.lower().startswith("bearer "):
+                auth_header = auth_val[7:].strip()
+
+        if not auth_header:
+            raise AuthenticationFailed("Missing internal service authentication key.")
+
+        expected = getattr(settings, "INTERNAL_SERVICE_SECRET", "")
+        fallback = getattr(settings, "INTERNAL_SERVICE_SECRET_FALLBACK", "")
+
+        is_valid = bool(expected and secrets.compare_digest(auth_header, expected))
+        if not is_valid and fallback:
+            is_valid = secrets.compare_digest(auth_header, fallback)
+
+        if not is_valid:
+            raise AuthenticationFailed("Invalid internal service authentication key.")
+
+        return True

@@ -6,11 +6,10 @@ Decouples liveness (is the process responsive?) from readiness
 Neither probe exposes secrets, environment variables, or internal stack traces.
 """
 
-from fastapi import APIRouter
-from fastapi.responses import JSONResponse
-
 from app.core.http_client import check_backend_health
 from app.core.redis import check_redis_health
+from fastapi import APIRouter
+from fastapi.responses import JSONResponse
 
 router = APIRouter(tags=["Health"])
 

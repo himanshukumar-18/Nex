@@ -3,10 +3,18 @@ NEX Agent Runtime — Redis Lifecycle & Health Unit Tests.
 """
 
 from unittest.mock import AsyncMock, patch
+
 import pytest
+from app.core.redis import check_redis_health, close_redis_pool, init_redis_pool
 from redis.exceptions import ConnectionError as RedisConnectionError
 
-from app.core.redis import check_redis_health, close_redis_pool, init_redis_pool
+
+@pytest.fixture(autouse=True)
+def reset_redis_globals():
+    import app.core.redis as r
+    r._redis_client, r._redis_pool = None, None
+    yield
+    r._redis_client, r._redis_pool = None, None
 
 
 @pytest.mark.asyncio

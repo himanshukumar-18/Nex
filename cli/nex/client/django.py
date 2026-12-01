@@ -5,8 +5,10 @@ Enforces explicit timeouts, connection pooling, correlation ID tracking,
 idempotent retries, and normalized error mapping.
 """
 
+import json
 import time
 import uuid
+from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager
 from typing import Any
 
@@ -60,17 +62,20 @@ class NexDjangoClient(AbstractContextManager["NexDjangoClient"]):
 
         self._client: httpx.Client | None = None
 
+    def _build_headers(self, accept: str = "application/json") -> dict[str, str]:
+        headers = {
+            "Accept": accept,
+            "User-Agent": "nex-cli/0.1.0",
+        }
+        token = self.api_key or get_stored_token()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
+
     def _get_client(self) -> httpx.Client:
         """Lazily initialize client instance."""
         if self._client is None or self._client.is_closed:
-            headers = {
-                "Accept": "application/json",
-                "User-Agent": "nex-cli/0.1.0",
-            }
-            token = self.api_key or get_stored_token()
-            if token:
-                headers["Authorization"] = f"Bearer {token}"
-
+            headers = self._build_headers()
             self._client = httpx.Client(
                 timeout=self._timeout,
                 limits=self._limits,
@@ -225,14 +230,205 @@ class NexDjangoClient(AbstractContextManager["NexDjangoClient"]):
         data = self.request("GET", "/health/")
         return BackendHealthStatus.model_validate(data)
 
-    def get_runs(self, limit: int = 10) -> list[dict[str, Any]]:
-        """Fetch historical task runs from backend."""
-        data = self.request("GET", "/runs/", params={"limit": limit})
-        runs = data.get("runs") if isinstance(data, dict) else None
+    def get_runs(
+        self,
+        limit: int = 10,
+        *,
+        status: str | None = None,
+        command: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch historical task runs from backend, with optional status/command filters."""
+        params: dict[str, Any] = {"page_size": limit}
+        if status:
+            params["status"] = status
+        if command:
+            params["command"] = command
+        data = self.request("GET", "/agent-runs/", params=params)
+        runs = data.get("results") if isinstance(data, dict) else None
+        if runs is None and isinstance(data, dict):
+            runs = data.get("runs")
         if isinstance(runs, list):
             return [r for r in runs if isinstance(r, dict)]
         return []
 
     def get_run(self, run_id: str) -> dict[str, Any]:
         """Fetch details of a specific task run from backend."""
-        return self.request("GET", f"/runs/{run_id}/")
+        return self.request("GET", f"/agent-runs/{run_id}/")
+
+    def create_run(
+        self,
+        command: str,
+        *,
+        title: str = "",
+        task_description: str = "",
+        target_path: str = "",
+        commit_sha: str = "",
+        config: dict[str, Any] | None = None,
+        repository: str | None = None,
+        auto_dispatch: bool = False,
+    ) -> dict[str, Any]:
+        """Create a new agent run on the backend."""
+        payload: dict[str, Any] = {
+            "command": command,
+            "title": title,
+            "task_description": task_description,
+            "source": "cli",
+            "target_path": target_path,
+            "commit_sha": commit_sha,
+            "config": config or {},
+            "auto_dispatch": auto_dispatch,
+        }
+        if repository:
+            payload["repository"] = repository
+        return self.request("POST", "/agent-runs/", json=payload)
+
+    def upload_run_context(
+        self,
+        run_id: str,
+        context_data: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Upload bounded repository context for a queued run."""
+        return self.request("POST", f"/agent-runs/{run_id}/context/", json=context_data)
+
+    def dispatch_run(self, run_id: str) -> dict[str, Any]:
+        """Dispatch a queued run to the agent runtime for execution."""
+        return self.request("POST", f"/agent-runs/{run_id}/dispatch/", json={})
+
+    def cancel_run(self, run_id: str) -> dict[str, Any]:
+        """Cancel a running or queued agent run."""
+        return self.request("POST", f"/agent-runs/{run_id}/cancel/", json={})
+
+    def poll_run_until_complete(
+        self,
+        run_id: str,
+        *,
+        poll_interval: float = 1.0,
+        timeout: float = 300.0,
+        on_poll: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        """Poll run status until it reaches a terminal state or timeout."""
+        terminal_statuses = {"completed", "failed", "cancelled"}
+        start_time = time.monotonic()
+
+        while True:
+            run_data = self.get_run(run_id)
+            if on_poll:
+                on_poll(run_data)
+
+            run_status = run_data.get("status")
+            if run_status in terminal_statuses:
+                return run_data
+
+            elapsed = time.monotonic() - start_time
+            if elapsed >= timeout:
+                raise NexClientTimeoutError(
+                    f"Agent run {run_id} did not complete within {timeout:.0f}s (last status: {run_status})"
+                )
+
+            sleep_time = min(poll_interval, max(0.1, timeout - elapsed))
+            time.sleep(sleep_time)
+
+    def get_run_events(
+        self,
+        run_id: str,
+        *,
+        after_sequence: int | None = None,
+        limit: int = 100,
+        stage: str | None = None,
+        event_type: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetch historical events for an agent run."""
+        params: dict[str, Any] = {"limit": limit}
+        if after_sequence is not None:
+            params["after_sequence"] = after_sequence
+        if stage:
+            params["stage"] = stage
+        if event_type:
+            params["event_type"] = event_type
+        return self.request("GET", f"/agent-runs/{run_id}/events/", params=params)
+
+    def get_run_telemetry(self, run_id: str) -> dict[str, Any]:
+        """Fetch aggregated execution telemetry for an agent run."""
+        return self.request("GET", f"/agent-runs/{run_id}/telemetry/")
+
+    def stream_run_events(
+        self,
+        run_id: str,
+        *,
+        after_sequence: int = 0,
+        timeout: float = 300.0,
+    ) -> Generator[dict[str, Any], None, None]:
+        """
+        Stream real-time SSE events for an agent run.
+        Yields event dictionaries with keys: sequence, event_type, stage, node, severity, message, data, etc.
+        """
+        headers = self._build_headers(accept="text/event-stream")
+        if after_sequence > 0:
+            headers["Last-Event-ID"] = str(after_sequence)
+
+        url = f"{self.base_url}/agent-runs/{run_id}/events/stream/"
+        current_event_type = "message"
+        current_id = None
+        data_lines: list[str] = []
+
+        with httpx.Client(timeout=timeout) as client:
+            with client.stream("GET", url, headers=headers) as response:
+                if response.status_code != 200:
+                    raise NexClientResponseError(
+                        f"Failed to connect to event stream (HTTP {response.status_code})",
+                        status_code=response.status_code,
+                    )
+
+                for line in response.iter_lines():
+                    if not line:
+                        if data_lines:
+                            raw_data = "\n".join(data_lines)
+                            try:
+                                parsed_data = json.loads(raw_data)
+                            except Exception:
+                                parsed_data = {"raw": raw_data}
+
+                            event_obj = {
+                                "event_type": current_event_type,
+                                "sequence": current_id,
+                                "data": parsed_data,
+                            }
+                            if isinstance(parsed_data, dict):
+                                if "event_type" in parsed_data:
+                                    event_obj["event_type"] = parsed_data["event_type"]
+                                if "sequence" in parsed_data:
+                                    event_obj["sequence"] = parsed_data["sequence"]
+                                if "stage" in parsed_data:
+                                    event_obj["stage"] = parsed_data["stage"]
+                                if "node" in parsed_data:
+                                    event_obj["node"] = parsed_data["node"]
+                                if "message" in parsed_data:
+                                    event_obj["message"] = parsed_data["message"]
+                                if "severity" in parsed_data:
+                                    event_obj["severity"] = parsed_data["severity"]
+
+                            yield event_obj
+
+                            if current_event_type == "close" or (
+                                isinstance(parsed_data, dict)
+                                and parsed_data.get("reason") == "terminal_state"
+                            ):
+                                break
+
+                        current_event_type = "message"
+                        current_id = None
+                        data_lines = []
+                        continue
+
+                    if line.startswith(":"):
+                        # SSE comment / heartbeat
+                        continue
+                    elif line.startswith("event:"):
+                        current_event_type = line[6:].strip()
+                    elif line.startswith("id:"):
+                        id_str = line[3:].strip()
+                        current_id = int(id_str) if id_str.isdigit() else id_str
+                    elif line.startswith("data:"):
+                        data_lines.append(line[5:].strip())
+
+

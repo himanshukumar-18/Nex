@@ -78,20 +78,19 @@ def test_cli_init_command(tmp_path: Path) -> None:
 
 def test_cli_inspect_command() -> None:
     """Test nex inspect returns repository summary."""
-    result = runner.invoke(app, ["inspect"])
+    result = runner.invoke(app, ["inspect", "--dry-run"])
     assert result.exit_code == 0
     assert "REPOSITORY INSPECTION" in result.output
-    assert "WORKSPACE METADATA" in result.output
+    assert "PLANNED INSPECTION SCOPE" in result.output
 
 
 def test_cli_inspect_json_command() -> None:
     """Test nex inspect --json outputs valid json payload."""
-    result = runner.invoke(app, ["inspect", "--json"])
+    result = runner.invoke(app, ["inspect", "--dry-run", "--json"])
     assert result.exit_code == 0
     data = json.loads(result.output)
     assert data["status"] == "ok"
-    assert "repository" in data["data"]
-    assert "git" in data["data"]
+    assert "context" in data["data"]
 
 
 def test_cli_review_command() -> None:

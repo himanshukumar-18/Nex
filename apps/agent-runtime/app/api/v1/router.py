@@ -6,9 +6,9 @@ All routes under /api/v1 require internal service authentication.
 """
 
 import datetime
-from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
 
+from app.api.v1.internal_repo_router import internal_repo_router
+from app.api.v1.internal_router import internal_router
 from app.api.v1.schemas import (
     AgentTaskRequest,
     AgentTaskResponse,
@@ -16,8 +16,12 @@ from app.api.v1.schemas import (
     ServicePingResponse,
 )
 from app.core.config import Settings, settings
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
 
 api_v1_router = APIRouter(prefix=settings.api_prefix)
+api_v1_router.include_router(internal_router)
+api_v1_router.include_router(internal_repo_router)
 
 
 @api_v1_router.get("/status", tags=["Status"])
@@ -48,7 +52,7 @@ async def service_ping(payload: ServicePingRequest) -> ServicePingResponse:
         status="ok",
         service="nex-agent-runtime",
         echo_message=payload.message,
-        timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        timestamp=datetime.datetime.now(datetime.UTC).isoformat(),
     )
 
 

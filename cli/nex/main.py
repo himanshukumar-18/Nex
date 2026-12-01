@@ -25,6 +25,7 @@ from nex.commands.init import init
 from nex.commands.inspect import inspect
 from nex.commands.login import login
 from nex.commands.pr import app as pr_app
+from nex.commands.repo import app as repo_app
 from nex.commands.repos import app as repos_app
 from nex.commands.review import review
 from nex.commands.runs import app as runs_app
@@ -259,6 +260,7 @@ app.add_typer(auth_app, name="auth")
 app.add_typer(config_app, name="config")
 app.add_typer(git_app, name="git")
 app.add_typer(pr_app, name="pr")
+app.add_typer(repo_app, name="repo")
 app.add_typer(repos_app, name="repos")
 app.add_typer(runs_app, name="runs")
 

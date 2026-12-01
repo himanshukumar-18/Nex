@@ -2,14 +2,13 @@
 NEX Agent Runtime — Exception Handling Unit Tests.
 """
 
-from fastapi import APIRouter
 import httpx
-from pydantic import BaseModel
 import pytest
 import pytest_asyncio
-
 from app.core.exceptions import DependencyUnavailableError, NexRuntimeError
 from app.main import create_app
+from fastapi import APIRouter
+from pydantic import BaseModel
 
 
 class SampleRequest(BaseModel):

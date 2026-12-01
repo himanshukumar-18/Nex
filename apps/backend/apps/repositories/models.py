@@ -5,8 +5,11 @@ user associations, permission scopes, and idempotent webhook deliveries.
 """
 
 from django.conf import settings
+from django.contrib.postgres.indexes import GinIndex
+from django.contrib.postgres.search import SearchVector
 from django.db import models
 from django.utils import timezone as django_timezone
+from pgvector.django import HnswIndex, VectorField
 
 from apps.core.models import BaseModel
 
@@ -550,6 +553,464 @@ class PullRequest(BaseModel):
 
     def __str__(self) -> str:
         return f"#{self.number} {self.title} ({self.repository.full_name})"
+
+
+# ---------------------------------------------------------------------------
+# Step 14 — Repository Intelligence Models
+# ---------------------------------------------------------------------------
+
+
+class RepositoryIndex(BaseModel):
+    """Tracks a point-in-time repository intelligence indexing run and its lifecycle state."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        DISCOVERING = "discovering", "Discovering"
+        INDEXING = "indexing", "Indexing"
+        ANALYZING = "analyzing", "Analyzing"
+        READY = "ready", "Ready"
+        FAILED = "failed", "Failed"
+        CANCELLED = "cancelled", "Cancelled"
+
+    repository = models.ForeignKey(
+        Repository,
+        on_delete=models.CASCADE,
+        related_name="indexes",
+        help_text="Target repository being indexed.",
+    )
+    status = models.CharField(
+        max_length=32,
+        choices=Status.choices,
+        default=Status.PENDING,
+        db_index=True,
+        help_text="Current lifecycle state of the indexing operation.",
+    )
+    index_version = models.PositiveIntegerField(
+        default=1,
+        help_text="Monotonically increasing version counter for repository index generations.",
+    )
+    commit_sha = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        help_text="Git commit SHA indexed by this run.",
+    )
+    branch = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        help_text="Branch name indexed by this run.",
+    )
+    total_files = models.PositiveIntegerField(
+        default=0,
+        help_text="Total files discovered in workspace scope.",
+    )
+    indexed_files = models.PositiveIntegerField(
+        default=0,
+        help_text="Number of eligible files processed into code intelligence.",
+    )
+    total_symbols = models.PositiveIntegerField(
+        default=0,
+        help_text="Total classes, methods, and functions extracted.",
+    )
+    total_chunks = models.PositiveIntegerField(
+        default=0,
+        help_text="Total vector-embedded code chunks generated.",
+    )
+    discovery_summary = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="High-level discovered repository structure, languages, frameworks, and architecture.",
+    )
+    error_message = models.TextField(
+        blank=True,
+        default="",
+        help_text="Error message if indexing encountered a terminal failure.",
+    )
+    correlation_id = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        db_index=True,
+        help_text="Correlation ID tracing this indexing job across logs and events.",
+    )
+    started_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="Timestamp when indexing execution started.",
+    )
+    completed_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="Timestamp when indexing completed or failed.",
+    )
+
+    class Meta(BaseModel.Meta):
+        verbose_name = "Repository Index"
+        verbose_name_plural = "Repository Indexes"
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["repository", "status"], name="repo_idx_status_idx"),
+            models.Index(fields=["repository", "index_version"], name="repo_idx_ver_idx"),
+            models.Index(fields=["repository", "created_at"], name="repo_idx_time_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return f"Index v{self.index_version} for {self.repository.full_name} ({self.status})"
+
+
+class IndexedFile(BaseModel):
+    """Maintains metadata, hash, and indexing state for a repository file."""
+
+    class FileType(models.TextChoices):
+        CODE = "code", "Code"
+        CONFIG = "config", "Configuration"
+        DOCUMENTATION = "documentation", "Documentation"
+        MANIFEST = "manifest", "Manifest"
+        DATA = "data", "Data"
+        OTHER = "other", "Other"
+
+    repository = models.ForeignKey(
+        Repository,
+        on_delete=models.CASCADE,
+        related_name="indexed_files",
+        help_text="Repository containing this file.",
+    )
+    repository_index = models.ForeignKey(
+        RepositoryIndex,
+        on_delete=models.CASCADE,
+        related_name="files",
+        help_text="Indexing generation that recorded this file version.",
+    )
+    path = models.CharField(
+        max_length=1024,
+        db_index=True,
+        help_text="Relative normalized file path within repository root.",
+    )
+    file_type = models.CharField(
+        max_length=32,
+        choices=FileType.choices,
+        default=FileType.CODE,
+        help_text="Classification of the file's engineering role.",
+    )
+    language = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        db_index=True,
+        help_text="Programming language detected for this file.",
+    )
+    size_bytes = models.BigIntegerField(
+        default=0,
+        help_text="File size in bytes on disk.",
+    )
+    content_hash = models.CharField(
+        max_length=64,
+        db_index=True,
+        help_text="SHA-256 hash of file content for change detection.",
+    )
+    is_binary = models.BooleanField(
+        default=False,
+        help_text="Flag indicating whether the file contains binary data.",
+    )
+    is_generated = models.BooleanField(
+        default=False,
+        help_text="Flag indicating whether file is machine-generated (e.g. minified, build output).",
+    )
+    is_excluded = models.BooleanField(
+        default=False,
+        help_text="Flag indicating whether file is excluded from deep semantic indexing.",
+    )
+    exclusion_reason = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        help_text="Reason for exclusion if not indexed (e.g. sensitive pattern, binary, large).",
+    )
+    last_indexed_at = models.DateTimeField(
+        default=django_timezone.now,
+        help_text="Timestamp when this file was last parsed and indexed.",
+    )
+
+    class Meta(BaseModel.Meta):
+        verbose_name = "Indexed File"
+        verbose_name_plural = "Indexed Files"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["repository", "path"],
+                name="unique_repo_file_path",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["repository", "content_hash"], name="repo_file_hash_idx"),
+            models.Index(fields=["repository", "language"], name="repo_file_lang_idx"),
+            models.Index(fields=["repository", "is_excluded"], name="repo_file_excl_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.path} ({self.language or 'unknown'}) - {self.repository.name}"
+
+
+class CodeSymbol(BaseModel):
+    """Stores parsed classes, functions, methods, and declarations extracted from code."""
+
+    class SymbolKind(models.TextChoices):
+        CLASS = "class", "Class"
+        FUNCTION = "function", "Function"
+        METHOD = "method", "Method"
+        VARIABLE = "variable", "Variable"
+        INTERFACE = "interface", "Interface"
+        TYPE = "type", "Type Definition"
+        MODULE = "module", "Module"
+
+    repository = models.ForeignKey(
+        Repository,
+        on_delete=models.CASCADE,
+        related_name="symbols",
+        help_text="Repository containing this symbol.",
+    )
+    indexed_file = models.ForeignKey(
+        IndexedFile,
+        on_delete=models.CASCADE,
+        related_name="symbols",
+        help_text="Source file containing the symbol definition.",
+    )
+    name = models.CharField(
+        max_length=255,
+        db_index=True,
+        help_text="Identifier name of the symbol.",
+    )
+    qualified_name = models.CharField(
+        max_length=512,
+        db_index=True,
+        help_text="Fully qualified symbol path (e.g. module.Class.method).",
+    )
+    kind = models.CharField(
+        max_length=32,
+        choices=SymbolKind.choices,
+        db_index=True,
+        help_text="AST classification of the symbol.",
+    )
+    start_line = models.PositiveIntegerField(
+        help_text="1-based starting line number in source file.",
+    )
+    end_line = models.PositiveIntegerField(
+        help_text="1-based ending line number in source file.",
+    )
+    docstring = models.TextField(
+        blank=True,
+        default="",
+        help_text="Associated documentation, docstring, or comment summary.",
+    )
+    content_hash = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        help_text="SHA-256 hash of the symbol source definition.",
+    )
+    metadata = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Parsed signatures, decorators, arguments, return types, or visibility modifiers.",
+    )
+
+    class Meta(BaseModel.Meta):
+        verbose_name = "Code Symbol"
+        verbose_name_plural = "Code Symbols"
+        indexes = [
+            models.Index(fields=["repository", "name"], name="sym_repo_name_idx"),
+            models.Index(fields=["repository", "kind"], name="sym_repo_kind_idx"),
+            models.Index(fields=["indexed_file", "start_line"], name="sym_file_line_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.kind} {self.qualified_name} (L{self.start_line}-{self.end_line})"
+
+
+class CodeDependency(BaseModel):
+    """Represents an import, call, or structural dependency between files or external packages."""
+
+    class DependencyType(models.TextChoices):
+        IMPORT = "import", "Import"
+        PACKAGE = "package", "Package Dependency"
+        CALL = "call", "Function/Method Call"
+        CONFIG = "config", "Configuration Reference"
+
+    class Confidence(models.TextChoices):
+        CONFIRMED = "confirmed", "Confirmed (Resolved directly to repository file)"
+        INFERRED = "inferred", "Inferred (Probable relative or dynamic link)"
+        UNRESOLVED = "unresolved", "Unresolved (External or third-party package)"
+
+    repository = models.ForeignKey(
+        Repository,
+        on_delete=models.CASCADE,
+        related_name="dependencies",
+        help_text="Repository containing this dependency relationship.",
+    )
+    source_file = models.ForeignKey(
+        IndexedFile,
+        on_delete=models.CASCADE,
+        related_name="outgoing_dependencies",
+        help_text="File initiating the import or dependency.",
+    )
+    target_file = models.ForeignKey(
+        IndexedFile,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="incoming_dependencies",
+        help_text="Internal destination file if resolved within repository.",
+    )
+    dependency_type = models.CharField(
+        max_length=32,
+        choices=DependencyType.choices,
+        default=DependencyType.IMPORT,
+        help_text="Type of dependency relationship.",
+    )
+    source_symbol = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        help_text="Source symbol initiating dependency, if localized.",
+    )
+    target_symbol = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        help_text="Imported or referenced symbol name.",
+    )
+    target_module = models.CharField(
+        max_length=512,
+        db_index=True,
+        help_text="Target module import path or external package name.",
+    )
+    is_internal = models.BooleanField(
+        default=True,
+        db_index=True,
+        help_text="True if target module belongs to internal repository source tree.",
+    )
+    confidence = models.CharField(
+        max_length=32,
+        choices=Confidence.choices,
+        default=Confidence.CONFIRMED,
+        help_text="Evidence confidence rating for this relationship.",
+    )
+
+    class Meta(BaseModel.Meta):
+        verbose_name = "Code Dependency"
+        verbose_name_plural = "Code Dependencies"
+        indexes = [
+            models.Index(fields=["repository", "target_module"], name="dep_repo_mod_idx"),
+            models.Index(fields=["repository", "is_internal"], name="dep_repo_intern_idx"),
+            models.Index(fields=["source_file", "target_file"], name="dep_src_tgt_idx"),
+        ]
+
+    def __str__(self) -> str:
+        arrow = "->" if self.is_internal else "-> [ext]"
+        return f"{self.source_file.path} {arrow} {self.target_module}"
+
+
+class CodeChunk(BaseModel):
+    """Semantic code chunk indexed with vector embedding for semantic search and retrieval."""
+
+    class ChunkType(models.TextChoices):
+        SYMBOL = "symbol", "Symbol Definition"
+        MODULE_HEADER = "module_header", "Module Header / Docstring"
+        CODE_BLOCK = "code_block", "Bounded Code Block"
+        MANIFEST = "manifest", "Project Manifest / Configuration"
+
+    repository = models.ForeignKey(
+        Repository,
+        on_delete=models.CASCADE,
+        related_name="chunks",
+        help_text="Repository containing this chunk.",
+    )
+    indexed_file = models.ForeignKey(
+        IndexedFile,
+        on_delete=models.CASCADE,
+        related_name="chunks",
+        help_text="File containing the chunk content.",
+    )
+    symbol = models.ForeignKey(
+        CodeSymbol,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="chunks",
+        help_text="Associated symbol if this chunk corresponds to a symbol definition.",
+    )
+    chunk_type = models.CharField(
+        max_length=32,
+        choices=ChunkType.choices,
+        default=ChunkType.CODE_BLOCK,
+        help_text="Structural role of the code chunk.",
+    )
+    start_line = models.PositiveIntegerField(
+        help_text="1-based starting line of the chunk in source file.",
+    )
+    end_line = models.PositiveIntegerField(
+        help_text="1-based ending line of the chunk in source file.",
+    )
+    content = models.TextField(
+        help_text="Normalized text/code content of the chunk.",
+    )
+    content_hash = models.CharField(
+        max_length=64,
+        db_index=True,
+        help_text="SHA-256 hash of chunk content to detect changes.",
+    )
+    language = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        help_text="Programming language of chunk.",
+    )
+    embedding = VectorField(
+        dimensions=1536,
+        null=True,
+        blank=True,
+        help_text="Dense vector embedding generated by OpenAI text-embedding-3-small (1536 dim).",
+    )
+    embedding_model = models.CharField(
+        max_length=128,
+        blank=True,
+        default="",
+        db_index=True,
+        help_text="Embedding model name used to generate the stored vector.",
+    )
+    embedding_dimensions = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        help_text="Dimensionality of the stored embedding vector.",
+    )
+    metadata = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Supplementary metadata (token count, symbol name, parent class, summary).",
+    )
+
+    class Meta(BaseModel.Meta):
+        verbose_name = "Code Chunk"
+        verbose_name_plural = "Code Chunks"
+        indexes = [
+            models.Index(fields=["repository", "chunk_type"], name="chunk_repo_type_idx"),
+            models.Index(fields=["indexed_file", "start_line"], name="chunk_file_line_idx"),
+            HnswIndex(
+                name="chunk_vector_hnsw_idx",
+                fields=["embedding"],
+                m=16,
+                ef_construction=64,
+                opclasses=["vector_cosine_ops"],
+            ),
+            GinIndex(
+                SearchVector("content", config="english"),
+                name="chunk_content_fts_gin_idx",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.indexed_file.path} (L{self.start_line}-{self.end_line}) [{self.chunk_type}]"
+
 
 
 

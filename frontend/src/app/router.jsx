@@ -7,6 +7,7 @@ import ProtectedRoute from '@/components/auth/ProtectedRoute';
 import DashboardPage from '@/pages/DashboardPage';
 import ProjectsPage from '@/pages/ProjectsPage';
 import RunsPage from '@/pages/RunsPage';
+import RunDetailPage from '@/pages/RunDetailPage';
 import ApprovalsPage from '@/pages/ApprovalsPage';
 import HistoryPage from '@/pages/HistoryPage';
 import SettingsPage from '@/pages/SettingsPage';
@@ -66,6 +67,10 @@ export const router = createBrowserRouter([
       {
         path: 'runs',
         element: <RunsPage />,
+      },
+      {
+        path: 'runs/:runId',
+        element: <RunDetailPage />,
       },
       {
         path: 'approvals',

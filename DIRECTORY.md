@@ -1,13 +1,37 @@
 # NEX — Repository Directory
 
-> **Status: Step 11 Completed & Frontend Fully Integrated** — Complete production-grade GitHub App authorization, repository synchronization, safe Git operations, Pull Request lifecycle automation, and end-to-end React frontend integration implemented and verified across Django REST Backend (`apps/backend/apps/repositories/`), React Frontend (`frontend/src/pages/`), and Python CLI (`nex *`). Follows the platform philosophy: **Understand → Plan → Build → Verify → Ship**.
+> **Status: Step 15 RAG & pgvector Hybrid Retrieval Completed & Fully Verified** — NEX combines production-grade Repository Intelligence (Step 14) with real PostgreSQL pgvector + Full-Text Search Hybrid Retrieval (`RRF k=60`), hardened OpenAI embedding generation, chunk embedding reuse & backfill, internal service isolation, and LangGraph evidence-grounded RAG execution. Follows the platform philosophy: **Understand → Plan → Build → Verify → Ship**.
+> - **Repository Intelligence & Hybrid RAG Retrieval (Step 14 & Step 15)**:
+>   - **pgvector & PostgreSQL FTS Schema**: Persistent `RepositoryIndex`, `IndexedFile`, `CodeSymbol`, `CodeDependency`, and `CodeChunk` (`VectorField(dimensions=1536)` with `HnswIndex vector_cosine_ops`, `embedding_model`, `embedding_dimensions`, and `GinIndex` on `SearchVector("content", config="english")`).
+>   - **Hybrid Retrieval & Reciprocal Rank Fusion**: `semantic_search_repository_chunks` (`pgvector.django.CosineDistance`) + `lexical_search_repository_intelligence` (PostgreSQL `SearchVector`/`SearchQuery`/`SearchRank` + exact identifier/symbol/path boost) fused by `hybrid_search_repository_intelligence` (`RRF k=60`) with span deduplication, optional dependency enrichment, bounded context budgets, and explicit degradation reporting (`degraded`, `method_status`) — never silent fallback when `mode="semantic"` fails.
+>   - **Hardened OpenAI Embeddings & Reuse**: Centralized `LLMProvider` (`embed_chunks`, `embed_documents`, `embed_query`) validates non-empty queries/dimensions/finiteness, skips blank chunks cleanly, retries only transient errors (`RateLimitError`, `Timeout`, `Unavailable`) with bounded exponential backoff, fails fast on auth/config errors, reuses unchanged DB chunk embeddings by `content_hash`, backfills missing embeddings, and protects partial inventories with `inventory_complete`.
+>   - **Internal Service & Run Isolation**: Nginx blocks `/api/v1/internal/` publicly with HTTP 403; FastAPI `/api/v1/internal/repositories/embed-query/` and Django `/api/v1/internal/repositories/<id>/search/` require `X-Internal-Service-Key`; internal search/overview endpoints validate optional `run_id` ownership against `AgentRun.repository`.
+>   - **LangGraph RAG Integration**: Reusable `app/agents/repo_intelligence/retriever.py` + `InspectWorkflow` (`CollectContextNode`, `AnalyzeArchitectureNode`, `VerifyEvidenceNode`, `GenerateReportNode`) retrieve bounded evidence wrapped inside `<untrusted_file_content>` tags with closing-tag escaping, verify real file paths, emit `RAG-001`, and attach `retrieval_summary`.
+>   - **CLI & React UI**: `nex repo index`, `status`, `search --mode hybrid|semantic|lexical --symbol-type ... --dependencies`, `symbols`, `deps --internal-only`, `impact`; React `ProjectsPage.jsx` Intelligence tab normalizes backend overview responses, adds mode selection, renders line ranges/source badges, and surfaces degraded/error alerts accessibly.
 > - **Unified Identity & Authorization Separation**: Firebase Authentication provides identity provider capabilities (Google, GitHub, Email/Password login). GitHub repository authorization is handled via a dedicated GitHub App flow, completely decoupled from Firebase user identity.
+> - **Production-Grade LangGraph Foundation (Step 13)**:
+>   - **Centralized OpenAI & LLM Provider**: Connection pooling/client caching, `SecretStr` credential protection, task-specific model resolution (`repository_understanding`, `planning`, `code_generation`, `debugging`, `verification`), configurable temperature/tokens/timeout/retries, structured output via Pydantic schemas, streaming support, error normalization into domain exceptions (`LLMAuthenticationError`, `LLMRateLimitError`, `LLMTimeoutError`, etc.), and accurate per-token cost estimation catalog (`estimate_cost_usd`) tracking prompt/completion tokens. Explicit fallback model policy with NO silent fallbacks. Deterministic mock provider and opt-in real OpenAI integration tests.
+>   - **Engine Hardening & State Safety**: Strict state safety scanner (`validate_state_safety`) detecting credential prefixes (`sk-`, `ghp_`, `gho_`, RSA private keys) and sensitive dictionary keys (`api_key`, `secret`, `password`, `token`), state size limit enforcement (512 KB), configurable recursion limits (default 50), and verified thread-isolated PostgreSQL checkpoint persistence (`NexCheckpointerManager` with `get_checkpoint_tuple` retrieval).
+>   - **Human-in-the-Loop Interruption & Resumption**: `HumanApprovalGateNode` interrupting graph execution on sensitive actions (e.g., publishing PRs), Django approval resolution endpoint (`POST /api/v1/agent-runs/<id>/approve/`) enforcing strict IDOR defense and atomic state transitions, and FastAPI execution resumption endpoint (`POST /api/v1/internal/agent-runs/{id}/resume/`) updating LangGraph checkpoint state via `workflow.graph.aupdate_state` and resuming the execution worker lifecycle.
+> - **Agent Run Management System (Phase 1 & 2)**: Authoritative lifecycle engine in Django (`apps.agent_runs`) connected to the FastAPI Agent Execution Coordinator (`apps.agent-runtime`). Persistent `AgentRun`, `AgentRunEvent`, and `AgentRunContext` models, strict lifecycle state transitions (`queued`, `running`, `waiting_approval`, `completed`, `failed`, `cancelled`), concurrency safety with `select_for_update()`, single-point mutation service `AgentRunLifecycleService`, strict IDOR isolation, path traversal defense, and security audit event logging (`AGENT_RUN_CREATED`, `AGENT_RUN_CANCELLED`).
+> - **FastAPI Execution Coordinator & Distributed Claims (Phase 2)**: Authenticated internal dispatch (`POST /api/v1/internal/agent-runs/{id}/execute/`), cooperative cancellation (`POST /api/v1/internal/agent-runs/{id}/cancel/`), and active status inspection (`GET /api/v1/internal/agent-runs/{id}/status/`). Distributed execution claims in Redis DB 1 via atomic Lua scripts (`acquire_claim.lua`, `renew_claim.lua`, `release_claim.lua`), owner token fencing, active background lease renewals (15s), bounded timeouts (30s default), cooperative cancellation events, and fail-closed availability policy.
+> - **LangGraph Workflow Engine (Phase 3)**: Core AI orchestration engine inside FastAPI (`apps.agent-runtime/app/agents/`). Shared typed `AgentState` (`TypedDict` with `add_messages` reducer), `NexGraphFactory` for building and compiling `StateGraph` pipelines, `BaseNode` abstraction with cooperative cancellation checks (`check_cancelled`), async PostgreSQL checkpoint persistence (`NexCheckpointerManager` using `AsyncPostgresSaver` with table prefix `langgraph_`), provider-independent `LLMProvider` boundary with `SecretStr` credentials, and `LangGraphWorkflow` adapter executing graphs while maintaining cooperative cancellation and reporting results to the coordinator.
+> - **`nex inspect` Codebase Intelligence Workflow (Phase 4)**: 12-node inspection graph (`InspectWorkflow`) executing repository discovery, context retrieval, deterministic technology detection, analysis planning, structural analysis, architecture classification, dependency analysis, data flow mapping, evidence verification, engineering quality assessment, report generation, and schema v1.0.0 validation. Untrusted file samples are sanitized within `<untrusted_file_content>` boundary tags to prevent prompt injection.
+> - **Events, Streaming & Observability (Phase 5)**: Monotonic sequence event persistence in PostgreSQL (`next_sequence` via `select_for_update()`), Redis Pub/Sub notification mechanism with transaction commit (`on_commit`) and graceful polling fallback, single-use 60s stream tickets (`POST /api/v1/agent-runs/{id}/events/ticket/`), authenticated SSE endpoint (`GET /api/v1/agent-runs/{id}/events/stream/`) with `Last-Event-ID` resumption, unbuffered Nginx proxy configuration, `RuntimeEventPublisher` and `NexLLMObservabilityCallbackHandler` capturing LLM usage, prompt/completion tokens, and workflow node/stage events, CLI live monitoring with `nex runs events` and live stepper during `nex inspect`, and React Runs Dashboard live monitoring with 12-stage visual stepper, telemetry bar, and structured log viewer.
+> - **CLI & Frontend Agent Execution Integration (Phase 6)**: Production-ready execution integration across CLI and Web. Developer can run repository inspections via `nex inspect`, monitor live execution steps via SSE, and manage runs via `nex runs list [--status/--command]`, `nex runs show <id>` (rich detail with telemetry, events, and report summary), and `nex runs cancel <id>`. Web dashboard provides dedicated `/runs/:runId` detail page with `RunObservabilityPanel` and `InspectionReportViewer` (cyber-brutalist tables for technologies, components, findings, and score bars for maintainability/readiness).
+> - **React Runs Dashboard (Phase 7)**: Complete, production-ready Agent Runs Dashboard in React. Aggregate summary metrics (`total`, `running`, `completed`, `failed`, `cancelled`, `queued`), interactive filter counters, URL search parameters synchronization (`useSearchParams`), multi-column run table with target scope and repository context, dedicated 4-tab `/runs/:runId` detail page (Execution, Report, Telemetry, Diagnostics), verified GitHub commit blob links (`/blob/<sha>/<path>#L<start>-L<end>`) with fallback to local relative paths and copy action, text-only XSS defense, JSON report export/download, and cooperative cancellation controls.
+> - **Production Hardening & Verification (Phase 8)**: Complete production-readiness hardening, security audit, scale and context limit bounding, and end-to-end integration verification. Key hardening enhancements:
+>   - **Security Audit & IDOR Elimination**: Added object-level ownership checks and permission tests on telemetry, stream tickets, run details, and events. Added filesystem symlink escape defense in `cli/nex/core/repository.py` resolving all file paths against repository root (`path.resolve().relative_to(root)`). Hardened LLM system prompts against prompt injection with explicit `<untrusted_file_content>` demarcation.
+>   - **Scale & Large Repository Bounds**: Tested on repositories up to 350 files, deeply nested directory hierarchies (15+ levels), 500 KB file truncations (capped at 64 KB per sample), and total context byte budget enforcement (50 KB boundary).
+>   - **Static Quality & Type Safety**: Clean MyPy verification on CLI (54 files, 0 errors) and Agent Runtime (35 files, 0 errors). Clean Ruff checks across Python codebase. Zero-warning React production build.
+>   - **Docker Infrastructure Parity**: Added LangGraph checkpoint and LLM provider configuration to `docker-compose.prod.yml`.
+> - **Django Run Dispatch & Internal Lifecycle Callback (Phase 2 & 4)**: User-facing run dispatch endpoint (`POST /api/v1/agent-runs/{id}/dispatch/`), context upload endpoint (`POST /api/v1/agent-runs/{id}/context/`), internal context retrieval endpoint (`GET /api/v1/internal/agent-runs/{id}/context/`), and internal lifecycle callback endpoint (`POST /api/v1/internal/agent-runs/{id}/lifecycle/`).
 > - **Local Git Foundation (Step 11 Phase 1)**: Safe subprocess argument execution (`subprocess.run(["git", ...])`, `shell=False`), robust working tree status, branch tracking, commit history, sensitive file/token redaction in diffs, detached HEAD / shallow clone / merge / rebase state detection (`nex git *`).
 > - **GitHub App Authorization & Token Security (Step 11 Phase 2)**: Cryptographic state token generation with atomic single-use burn (anti-replay/CSRF), RS256 GitHub App JWT generation, short-lived installation access tokens cached in Redis, object-level cross-user isolation, and constant-time HMAC-SHA256 webhook signature verification.
 > - **GitHub Repository Integration (Step 11 Phase 3)**: Safe paginated repository discovery, idempotent database upserts into PostgreSQL `Repository` model, non-destructive tombstoning (`is_active=False, sync_status="removed"`), webhook lifecycle ingestion (`installation_repositories`, `repository`), versioned REST API (`/api/v1/repositories/`), full-featured React dashboard with metrics/filters/detail drawer, and CLI command suite (`nex repos list`, `nex repos sync`, `nex repos show`).
 > - **Safe Git Operations & Pull Requests (Step 11 Phase 4 & 5)**: Explicit file staging, commit author attribution, push authentication via ephemeral short-lived GitHub App tokens, preview fingerprint validation, pre-PR automated checks, and full PR publish workflow (`nex pr`).
-> - **End-to-End React Frontend Integration**: All primary application pages (`DashboardPage`, `ProjectsPage`, `ApprovalsPage`, `HistoryPage`, `SettingsPage`, `RunsPage`) wired to live Django API endpoints, featuring Cyber Brutalist design, skeleton loaders, and zero TypeScript files.
-> - **Automated Test Coverage**: **490/490 passing automated tests** (195 Django backend + 34 FastAPI agent-runtime + 125 React frontend + 136 Python CLI). All Docker services operational and healthy.
+> - **End-to-End React Frontend Integration**: All primary application pages (`DashboardPage`, `ProjectsPage`, `ApprovalsPage`, `HistoryPage`, `SettingsPage`, `RunsPage`, `RunDetailPage`) wired to live Django API endpoints, featuring Cyber Brutalist design, status metrics strip, dispatch button for queued runs, modal auto-dispatch toggle, cancellation confirmation dialog, dedicated detail view, normalized Repository Intelligence & hybrid RAG search panel, and zero TypeScript files.
+> - **Automated Test Coverage**: **872 verified passing tests** (345 Django backend + 176 FastAPI agent-runtime [2 opt-in external OpenAI tests skipped] + 190 Python CLI + 161 React frontend across 27 test files). All 6 Docker services operational and healthy.
 
 ---
 
@@ -92,7 +116,33 @@ nex - ai software engineer/
 │   │       │   ├── migrations/
 │   │       │   │   └── 0001_initial.py  # User, CliAuthorizationCode, CliSession database migrations
 │   │       │   └── tests/               # Accounts and CLI flow test suite (28 tests)
-│   │       ├── agent_runs/              # Agent execution records (empty placeholder)
+│   │       ├── agent_runs/              # Agent Run Management foundation (Phase 1, 2, 4 & 5)
+│   │       │   ├── __init__.py          # Package marker
+│   │       │   ├── apps.py              # AppConfig (apps.agent_runs)
+│   │       │   ├── events.py            # Event catalog constants, schema version 1.0, 64KB payload bounds, token masking
+│   │       │   ├── models.py            # AgentRun (with next_sequence), AgentRunEvent (monotonic sequence), AgentRunContext
+│   │       │   ├── serializers.py       # Serializers for runs, events, telemetry, cancel, context, stream tickets
+│   │       │   ├── urls.py              # /api/v1/agent-runs/ routing (runs, detail, cancel, dispatch, context, events, telemetry, stream, ticket)
+│   │       │   ├── views.py             # AgentRunListCreateView, DetailView, CancelView, DispatchView, EventsListView, TelemetryView, StreamTicketView, EventsStreamView
+│   │       │   ├── internal_urls.py     # /api/v1/internal/agent-runs/ routing (<id>/lifecycle/, <id>/context/, <id>/events/)
+│   │       │   ├── internal_views.py    # AgentRunInternalLifecycleView, ContextView, EventsView (HasInternalServiceKey protected)
+│   │       │   ├── services/
+│   │       │   │   ├── __init__.py      # AgentRunLifecycleService (create_run, cancel_run, dispatch_run, transition_to, context purging)
+│   │       │   │   └── events.py        # EventPublishingService (monotonic sequence, batch record, Redis Pub/Sub, stream tickets, telemetry)
+│   │       │   ├── migrations/
+│   │       │   │   ├── __init__.py      # Migrations marker
+│   │       │   │   ├── 0001_initial.py  # AgentRun & AgentRunEvent initial migration with 7 performance indexes
+│   │       │   │   ├── 0002_alter_agentrun_error_and_more.py # AgentRunContext model migration
+│   │       │   │   └── 0003_agent_runs_events_observability.py # Next sequence, schema version, source, workflow, stage, node, severity, unique constraint
+│   │       │   └── tests/               # Comprehensive agent run test suite (124 tests)
+│   │       │       ├── __init__.py
+│   │       │       ├── test_agent_runs.py               # Core CRUD, state machine, transitions, IDOR, filters (81 tests)
+│   │       │       ├── test_context_api.py              # Context upload, permissions, size bounds, traversal checks (10 tests)
+│   │       │       ├── test_dispatch_api.py             # Run dispatch, auto-dispatch, status checks (6 tests)
+│   │       │       ├── test_internal_lifecycle_api.py   # Internal service key auth, callbacks, error persistence (7 tests)
+│   │       │       ├── test_cancellation_propagation.py # Runtime cancellation signaling & resilience (2 tests)
+│   │       │       ├── test_event_publishing.py         # Monotonic sequence allocation, Redis Pub/Sub, tickets, batching (7 tests)
+│   │       │       └── test_sse_streaming.py            # Public SSE streaming, tickets, replay, heartbeats, auth (11 tests)
 │   │       ├── audit_logs/              # Security and activity audit trail
 │   │       │   ├── __init__.py
 │   │       │   ├── apps.py              # AppConfig (apps.audit_logs)
@@ -100,28 +150,38 @@ nex - ai software engineer/
 │   │       │   └── migrations/
 │   │       │       ├── 0001_initial.py  # SecurityAuditEvent initial migration
 │   │       │       ├── 0002_alter_securityauditevent_event_type.py # Added GITHUB_REPOSITORIES_SYNCED
-│   │       │       └── 0003_alter_securityauditevent_event_type.py # Added GITHUB_PULL_REQUEST_CREATED & SYNCED
+│   │       │       ├── 0003_alter_securityauditevent_event_type.py # Added GITHUB_PULL_REQUEST_CREATED & SYNCED
+│   │       │       └── 0004_alter_securityauditevent_add_agent_run_events.py # Added AGENT_RUN_CREATED & AGENT_RUN_CANCELLED
 │   │       ├── projects/                # Project management (empty placeholder)
-│   │       └── repositories/            # Git & GitHub App integration (Step 11)
+│   │       └── repositories/            # Git, GitHub App & Repository Intelligence / Hybrid RAG (Step 11, 14 & 15)
 │   │           ├── __init__.py
 │   │           ├── apps.py              # AppConfig (apps.repositories)
-│   │           ├── models.py            # GitHubInstallation, GitHubWebhookEvent, Repository, GitOperation, PullRequest
-│   │           ├── serializers.py       # Serializers for status, init, installations, repositories, sync, operations, push tokens, pull requests
-│   │           ├── urls.py              # /api/v1/repositories/ routing (repos, sync, status, install, callback, installations, webhook, operations, push-token, pulls)
-│   │           ├── views.py             # RepositoryListView, Detail, Sync, Status, GitHubStatusView, Install, Callback, Disconnect, Webhook, Operations, PushToken, PullRequests
+│   │           ├── internal_urls.py     # /api/v1/internal/repositories/ routing (<id>/index-batch/, <id>/intelligence/, <id>/search/)
+│   │           ├── models.py            # GitHubInstallation, GitHubWebhookEvent, Repository, GitOperation, PullRequest, RepositoryIndex, IndexedFile, CodeSymbol, CodeDependency, CodeChunk (HNSW + FTS GIN)
+│   │           ├── serializers.py       # Serializers for GitHub sync, operations, PRs, intelligence overview, hybrid RAG search & internal search
+│   │           ├── urls.py              # /api/v1/repositories/ routing (repos, sync, status, install, callback, webhook, operations, pulls, index, intelligence, search, symbols, deps, impact)
+│   │           ├── views.py             # Public & internal repository views (trigger, status, overview, hybrid search, symbols, deps, impact, batch ingestion, internal search)
 │   │           ├── services/
 │   │           │   ├── __init__.py
 │   │           │   ├── github_app.py    # GitHubAppService (JWT RS256, token cache, webhook HMAC)
+│   │           │   ├── intelligence.py  # pgvector CosineDistance semantic search, PostgreSQL FTS lexical search, RRF hybrid fusion, chunk reuse/backfill & blast radius
 │   │           │   ├── pull_request.py  # PullRequestService (preview fingerprinting, PR creation, live status sync)
 │   │           │   └── sync.py          # RepositorySyncService (paginated discovery, upserts, tombstoning)
 │   │           ├── migrations/
 │   │           │   ├── 0001_initial.py  # GitHubInstallation & GitHubWebhookEvent initial migration
 │   │           │   ├── 0002_repository.py # Repository model migration
 │   │           │   ├── 0003_gitoperation.py # GitOperation model migration (Phase 4)
-│   │           │   └── 0004_pullrequest.py # PullRequest model migration (Phase 5)
-│   │           └── tests/               # Repository, GitHub App, Callback resilience & PR test suite
+│   │           │   ├── 0004_pullrequest.py # PullRequest model migration (Phase 5)
+│   │           │   ├── 0005_indexedfile_codesymbol_codedependency_codechunk_and_more.py # Step 14 Repository Intelligence + HNSW vector index
+│   │           │   └── 0006_codechunk_embedding_metadata_and_fts.py # Step 15 CodeChunk embedding_model, embedding_dimensions & PostgreSQL FTS GinIndex
+│   │           └── tests/               # Repository, GitHub App, PR, Sync & pgvector Hybrid RAG test suites
+│   │               ├── test_git_operations.py
+│   │               ├── test_github_app.py
+│   │               ├── test_pull_requests.py
+│   │               ├── test_repository_intelligence.py
+│   │               └── test_repository_sync.py
 │   │
-│   └── agent-runtime/                   # FastAPI AI agent service
+│   └── agent-runtime/                   # FastAPI AI agent execution service
 │       ├── requirements.txt             # Pinned Python dependencies (FastAPI, Redis, Uvicorn, httpx, pytest)
 │       ├── pytest.ini                   # Asyncio test configuration
 │       ├── app/
@@ -129,7 +189,8 @@ nex - ai software engineer/
 │       │   ├── core/
 │       │   │   ├── __init__.py          # Settings export marker
 │       │   │   ├── auth.py              # Constant-time internal service authentication middleware (rotation support)
-│       │   │   ├── config.py            # Pydantic Settings & strict validation
+│       │   │   ├── claims.py            # Redis DB 1 distributed execution claims, atomic Lua scripts, fencing & lease renewal
+│       │   │   ├── config.py            # Pydantic Settings & strict validation (coordinator timeouts & lease settings)
 │       │   │   ├── exceptions.py        # Centralized error handlers & normalized JSON envelopes
 │       │   │   ├── http_client.py       # Async httpx client pool with correlation header propagation
 │       │   │   ├── logging.py           # Single-line JSON logger with ContextVar correlation & scrubbing
@@ -140,23 +201,67 @@ nex - ai software engineer/
 │       │   │   ├── health.py            # Decoupled /health (liveness) and /health/ready (readiness)
 │       │   │   └── v1/
 │       │   │       ├── __init__.py      # V1 API package marker
-│       │   │       ├── router.py        # Versioned router prefix /api/v1 & /status, /ping, /tasks endpoints
-│       │   │       └── schemas.py       # Strict Pydantic communication contracts (ping, task execution)
-│       │   ├── agents/                  # LangGraph agent definitions (future Step 6B+)
-│       │   ├── services/                # Business-logic services (future Step 6B+)
-│       │   ├── tools/                   # Agent tool implementations (future Step 6B+)
-│       │   └── workflows/               # Multi-step agent workflows (future Step 6B+)
-│       └── tests/                       # Agent-runtime test suite (34 tests)
+│       │   │       ├── router.py        # Versioned router prefix /api/v1 & includes internal_router
+│       │   │       ├── internal_router.py # Internal execution endpoints (/execute/, /status/, /cancel/, /resume/)
+│       │   │       ├── internal_repo_router.py # Internal repo indexing, impact analysis & /embed-query/ endpoints
+│       │   │       └── schemas.py       # Strict Pydantic communication contracts (execution, indexing, embed-query)
+│       │   ├── workflows/               # Provider-independent workflow execution interface
+│       │   │   ├── __init__.py          # Workflow package exports
+│   │       │   ├── base.py              # BaseWorkflow ABC & WorkflowResult contract
+│   │       │   ├── context.py           # WorkflowContext dataclass with cooperative cancellation events
+│   │       │   └── registry.py          # WorkflowRegistry singleton (real inspect workflow, stubs for others)
+│       │   ├── agents/                  # LangGraph workflow engine, Repository Intelligence & RAG (Phase 3, 4, 5, Step 13, 14, 15)
+│       │   │   ├── __init__.py          # Public exports (AgentState, NexGraphFactory, InspectWorkflow, schemas, etc.)
+│       │   │   ├── checkpointer.py      # Async PostgreSQL checkpointer manager (AsyncPostgresSaver + MemorySaver fallback)
+│       │   │   ├── events.py            # RuntimeEventPublisher & NexLLMObservabilityCallbackHandler (tokens, models, durations)
+│       │   │   ├── exceptions.py        # Graph & LLM domain exceptions (GraphBuildError, CheckpointerNotReadyError, LLMProviderError, etc.)
+│       │   │   ├── execution.py         # LangGraphWorkflow adapter + stub workflows
+│       │   │   ├── graph_factory.py     # NexGraphFactory builder and compiler
+│       │   │   ├── inspect_detection.py # Deterministic manifest-based technology detector
+│       │   │   ├── inspect_nodes.py     # 12 inspection graph nodes with RAG retrieval context enrichment & RAG-001 evidence verification
+│       │   │   ├── inspect_schemas.py   # Pydantic schemas (InspectionReport v1.0.0 including retrieval_summary, Finding, FindingEvidence, etc.)
+│       │   │   ├── inspect_workflow.py  # InspectWorkflow(LangGraphWorkflow) 12-node pipeline
+│       │   │   ├── llm_provider.py      # Centralized LLM & Embeddings provider (Mock / OpenAI / Anthropic, batching, dimension check, retry)
+│       │   │   ├── nodes.py             # BaseNode interface and CancellationCheckNode
+│       │   │   ├── repo_intelligence/   # Repository Intelligence & RAG Evidence package (Step 14 & Step 15)
+│       │   │   │   ├── __init__.py
+│       │   │   │   ├── architecture.py  # Architecture layer classifier
+│       │   │   │   ├── chunker.py       # Symbol-aware bounded code chunker with SHA-256 hashes
+│       │   │   │   ├── dependencies.py  # Import dependency graph & Tarjan circular dependency detection
+│       │   │   │   ├── discovery.py     # Structure, language, framework & entry-point discovery
+│       │   │   │   ├── impact.py        # Blast radius impact simulator
+│       │   │   │   ├── indexer.py       # Incremental indexer with chunk-hash embedding reuse, sensitive path defense & failure safety
+│       │   │   │   ├── parser.py        # AST/lexical parsers across Python, JS/TS, and Go
+│       │   │   │   ├── retriever.py     # Reusable hybrid RAG evidence retriever (<untrusted_file_content> escaping & budget)
+│       │   │   │   └── schemas.py       # Parsed symbols, chunks, dependencies & impact schemas
+│       │   │   └── state.py             # AgentState TypedDict and make_initial_state
+│       │   └── services/                # Business-logic services
+│       │       ├── __init__.py          # Services export
+│       │       └── coordinator.py       # ExecutionCoordinator (claims, background tasks, timeouts, reporting)
+│       └── tests/                       # Comprehensive FastAPI test suite (176 passed, 2 opt-in external OpenAI skipped)
 │           ├── __init__.py
-│           ├── conftest.py              # Async test fixtures & ASGITransport client
-│           ├── test_api_v1.py           # Versioned API status endpoint tests
-│           ├── test_body_limit.py       # Actual streaming body limit & chunked transfer tests (4 tests)
-│           ├── test_config.py           # Settings validation & constraint tests
-│           ├── test_exceptions.py       # Normalized error envelope tests (404, 405, 422, 500, custom)
-│           ├── test_health.py           # Liveness & readiness dependency failure tests
-│           ├── test_middleware.py       # Correlation ID propagation & 413 payload limit tests
-│           ├── test_redis.py            # Async Redis connection pool lifecycle tests
-│           └── test_service_auth.py     # Shared-secret verification & rotation fallback tests (6 tests)
+│           ├── conftest.py              # Test settings, async client fixtures & singleton llm_provider test isolation
+│           ├── test_api_v1.py           # V1 router tests
+│           ├── test_body_limit.py       # Request body size limit tests
+│           ├── test_checkpointing.py    # PostgreSQL and memory checkpointer lifecycle tests
+│           ├── test_claims.py           # Redis DB 1 atomic claim acquisition, fencing, renewal, release tests
+│           ├── test_config.py           # Settings validation tests
+│           ├── test_coordinator.py      # Execution coordinator lifecycle, timeout, cancellation, reporting tests
+│           ├── test_exceptions.py       # Error normalization tests
+│           ├── test_graph_foundation.py # AgentState, NexGraphFactory, BaseNode, CancellationCheckNode tests
+│           ├── test_health.py           # Health endpoints tests
+│           ├── test_human_approval.py   # HumanApprovalGate interrupt & resumption tests
+│           ├── test_inspect_workflow.py # Technology detection, schemas, RAG retriever, InspectWorkflow e2e tests
+│           ├── test_llm_provider.py     # Provider selection, embeddings batching, validation, retry & SecretStr tests
+│           ├── test_middleware.py       # Middleware stack tests
+│           ├── test_openai_live.py      # Opt-in live OpenAI chat & embeddings tests (skipped unless RUN_REAL_OPENAI_TESTS=true)
+│           ├── test_redis.py            # Redis connection pool tests
+│           ├── test_reliability.py      # Worker reliability, cancellation & state replay tests
+│           ├── test_repo_intelligence.py# AST parser, chunker, indexer reuse/failure, /embed-query/ & impact endpoint tests
+│           ├── test_runtime_events.py   # Runtime event publisher & LLM observability handler tests
+│           ├── test_service_auth.py     # Internal service key authentication & rotation tests
+│           ├── test_state_safety.py     # Secret redaction & state safety boundary tests
+│           └── test_workflow_integration.py # LangGraphWorkflow adapter & registry integration tests
 │
 ├── cli/
 │   ├── nex/                             # NEX CLI application package
@@ -165,7 +270,7 @@ nex - ai software engineer/
 │   │   ├── client/                      # Backend API communication
 │   │   │   ├── __init__.py
 │   │   │   ├── contracts.py             # Pydantic models for backend contracts
-│   │   │   ├── django.py                # Synchronous httpx client for Django API gateway
+│   │   │   ├── django.py                # Synchronous httpx client for Django API gateway (runs, context upload, dispatch, polling)
 │   │   │   └── exceptions.py            # Typed client transport exceptions
 │   │   ├── commands/                    # Command implementations
 │   │   │   ├── __init__.py              # Command exports
@@ -174,11 +279,12 @@ nex - ai software engineer/
 │   │   │   ├── fix.py                   # nex fix (issue fix plan & HIGH-risk approval)
 │   │   │   ├── git.py                   # nex git (status, branches, log, diff, remotes, inspect, branch create/switch, stage, unstage, staged, commit, push)
 │   │   │   ├── init.py                  # nex init (.nex/config.toml scaffolding)
-│   │   │   ├── inspect.py               # nex inspect (working tree, languages, manifests)
+│   │   │   ├── inspect.py               # nex inspect (AI codebase intelligence, --path, --dry-run, --json, --summary)
 │   │   │   ├── pr.py                    # nex pr (CRITICAL-risk approval, PR comparison preview, publish, list, view)
+│   │   │   ├── repo.py                  # nex repo (index, status, search --mode, symbols, deps --internal-only, impact)
 │   │   │   ├── repos.py                 # nex repos (list, sync, show synchronized repositories)
 │   │   │   ├── review.py                # nex review (--staged diff inspection)
-│   │   │   ├── runs.py                  # nex runs (historical run inspection via backend)
+│   │   │   ├── runs.py                  # nex runs (list with status/command filters, show with telemetry/events/report, cancel, get, events -f)
 │   │   │   ├── security.py              # nex security (sensitive file & credential scan)
 │   │   │   └── test.py                  # nex test (hybrid sandbox policy verification)
 │   │   ├── config/                      # Configuration management
@@ -195,26 +301,32 @@ nex - ai software engineer/
 │   │   │   ├── execution_policy.py      # ExecutionPolicy (LOCAL vs REMOTE_SANDBOX)
 │   │   │   ├── exit_codes.py            # POSIX ExitCode constants (0 to 8)
 │   │   │   ├── git.py                   # Local Git service (safe subprocess, diff redaction, state parsing, branch management, staging, commit, push)
-│   │   │   └── repository.py            # GitStatus, path traversal defense, sensitive file scan
+│   │   │   └── repository.py            # GitStatus, collect_safe_context, inventory_complete tracking, path traversal & sensitive file scan
 │   │   └── output/                      # Terminal & JSON presentation
 │   │       ├── __init__.py
 │   │       ├── json.py                  # Machine-readable JSON output on stdout
 │   │       └── terminal.py              # Rich Cyber Brutalist formatting with design tokens
-│   └── tests/                           # CLI automated test suite (136 tests)
+│   └── tests/                           # CLI automated test suite (190 tests across 19 files)
 │       ├── __init__.py
-│       ├── test_approvals_and_policy.py # ApprovalPolicy, RiskLevel, and ExecutionPolicy tests (7 tests)
-│       ├── test_auth.py                 # CLI PKCE and credentials vault tests (12 tests)
-│       ├── test_auth_github.py          # GitHub CLI authentication tests (5 tests)
-│       ├── test_cli_commands.py         # Typer argument hoisting and command execution tests (16 tests)
-│       ├── test_client.py               # Django API client tests (6 tests)
-│       ├── test_config.py               # Layered config & TOML serialization tests (5 tests)
-│       ├── test_exit_codes_and_exceptions.py # POSIX exit code mapping tests (3 tests)
-│       ├── test_git.py                  # Local Git inspection test suite (22 tests)
-│       ├── test_git_operations.py       # Safe Git operations (branch, stage, commit, push, plan) tests (29 tests)
-│       ├── test_output.py               # Cyber Brutalist terminal output tests (3 tests)
-│       ├── test_pr.py                   # Pull Request integration test suite (12 tests)
-│       ├── test_repos.py                # GitHub repository discovery CLI tests (9 tests)
-│       └── test_repository.py           # Repository path validation tests (7 tests)
+│       ├── test_approvals_and_policy.py # ApprovalPolicy, RiskLevel, and ExecutionPolicy tests
+│       ├── test_auth.py                 # CLI PKCE and credentials vault tests
+│       ├── test_auth_github.py          # GitHub CLI authentication tests
+│       ├── test_cli_commands.py         # Typer argument hoisting and command execution tests
+│       ├── test_client.py               # Django API client tests
+│       ├── test_config.py               # Layered config & TOML serialization tests
+│       ├── test_context_collector.py    # Context collection, limits, gitignore, and sensitivity tests
+│       ├── test_exit_codes_and_exceptions.py # POSIX exit code mapping tests
+│       ├── test_git.py                  # Local Git inspection test suite
+│       ├── test_git_operations.py       # Safe Git operations (branch, stage, commit, push, plan) tests
+│       ├── test_inspect_command.py      # nex inspect e2e, dry-run, json, scoped path, error tests
+│       ├── test_live_monitoring.py      # nex runs events [-f] SSE stream and live stepper tests
+│       ├── test_output.py               # Cyber Brutalist terminal output tests
+│       ├── test_pr.py                   # Pull Request integration test suite
+│       ├── test_repo_commands.py        # nex repo index, status, search (--mode/--symbol-type/degraded), impact tests
+│       ├── test_repos.py                # GitHub repository discovery CLI tests
+│       ├── test_repository.py           # Repository path validation tests
+│       ├── test_runs_commands.py        # nex runs list, show, cancel, filters, and JSON tests
+│       └── test_scale_and_hardening.py  # Large repo inventory bounds, symlink defense & scale tests
 │
 ├── frontend/                            # React web application (Step 8 Foundation)
 │   ├── index.html                       # HTML entry point with Cyber Brutalist fonts
@@ -236,6 +348,9 @@ nex - ai software engineer/
 │   │   │   │   └── ProtectedRoute.jsx   # Route guard with auth & role check
 │   │   │   ├── github/                  # GitHub App Integration components
 │   │   │   │   └── GitHubIntegrationCard.jsx # GitHub App authorization, connection status & disconnect modal
+│   │   │   ├── runs/                    # Agent run observability components (Phase 5, 6 & 7)
+│   │   │   │   ├── RunObservabilityPanel.jsx # 12-stage stepper, telemetry bar (tokens/models/duration), live log viewer & SSE stream
+│   │   │   │   └── InspectionReportViewer.jsx # Structured report viewer with verified GitHub commit blob links, fallback relative paths, collapsible findings, XSS-safe code blocks, and JSON export/download
 │   │   │   ├── ui/                      # Cyber Brutalist UI Kit
 │   │   │   │   ├── Button.jsx           # Variants (primary, secondary, outline, danger, cyan)
 │   │   │   │   ├── Input.jsx            # Form input with icon, error, and monospace styling
@@ -280,7 +395,8 @@ nex - ai software engineer/
 │   │   │   │   └── CliAuthConsentPage.jsx # CLI OAuth PKCE approval & callback consent
 │   │   │   ├── DashboardPage.jsx        # Live system control dashboard (telemetry, repositories, Git activity, shortcuts)
 │   │   │   ├── ProjectsPage.jsx         # Projects & Repositories dashboard (metrics, filters, sync, tabs, PR preview & creation)
-│   │   │   ├── RunsPage.jsx             # Agent runs & LangGraph execution shell (CLI workflow guide & runs telemetry)
+│   │   │   ├── RunsPage.jsx             # Production Agent Runs dashboard featuring aggregate metrics banner, URL filter sync, search input, target scope column, and cursor pagination
+│   │   │   ├── RunDetailPage.jsx        # Dedicated 4-tab agent run detail & live monitoring page (/runs/:runId) featuring Execution Timeline, Inspection Report, Telemetry, and Failure Diagnostics
 │   │   │   ├── ApprovalsPage.jsx        # Human-in-the-loop approvals (pending ops, 4-tier policy matrix, audit trail)
 │   │   │   ├── HistoryPage.jsx          # Immutable audit log (searchable, filterable, paginated Git operations)
 │   │   │   ├── SettingsPage.jsx         # Identity credentials, password reset, GitHub App, CLI sessions, API architecture
@@ -291,38 +407,42 @@ nex - ai software engineer/
 │   │   │   ├── authApi.js               # Dedicated authentication and CLI API endpoints
 │   │   │   ├── githubApi.js             # Dedicated GitHub App authorization & disconnect API
 │   │   │   ├── repositoryApi.js         # Repository listing, detail, sync, Git operations, and PR API
-│   │   │   ├── runsApi.js               # Agent execution runs API service boundary
+│   │   │   ├── runsApi.js               # Agent execution runs, events, telemetry, metrics, stream tickets & SSE API
 │   │   │   ├── systemApi.js             # Liveness and readiness system health probes
 │   │   │   ├── firebase.js              # Firebase SDK singleton and auth helper methods
 │   │   │   └── errorHandler.js          # Django error envelope normalization (DRF + status)
 │   │   └── styles/
 │   │       └── index.css                # CSS variables, modern <dialog> & brutal scrollbars
-│   └── tests/                           # Vitest component & unit tests (125 tests across 23 test suites)
+│   └── tests/                           # Vitest component & unit tests (161 tests across 27 test suites)
 │       ├── vitest.setup.js              # JSDOM polyfills & setup
 │       ├── test-utils.jsx               # Custom render with Redux and MemoryRouter
-│       ├── AccountLinkingModal.test.jsx # Account linking & credential merge flow tests (7 tests)
-│       ├── api.test.js                  # Axios configuration, interceptor & retry tests (9 tests)
-│       ├── AppLayout.test.jsx           # App layout navigation & shell tests (4 tests)
-│       ├── ApprovalsPage.test.jsx       # Approvals page tabs, policy matrix & pending badges (4 tests)
-│       ├── authApi.test.js              # Dedicated authApi endpoint & sync tests (10 tests)
-│       ├── authSlice.test.js            # Redux auth slice reducers & actions (8 tests)
-│       ├── Button.test.jsx              # Button variants & state tests (5 tests)
-│       ├── CliAuthConsentPage.test.jsx  # CLI PKCE authorization consent tests (3 tests)
-│       ├── DashboardPage.test.jsx       # Live telemetry, metrics, activity & refresh tests (5 tests)
-│       ├── env.test.js                  # Environment configuration validation (2 tests)
-│       ├── ErrorBoundary.test.jsx       # Crash capture & fallback rendering (3 tests)
-│       ├── errorHandler.test.js         # DRF error envelope normalization (8 tests)
-│       ├── firebase.test.js             # Firebase auth provider & token tests (9 tests)
-│       ├── GitHubIntegrationCard.test.jsx # GitHub App connect & disconnect flow tests (5 tests)
-│       ├── HistoryPage.test.jsx         # Immutable audit log search, filter & copy tests (4 tests)
-│       ├── Modal.test.jsx               # HTML5 native dialog modal tests (2 tests)
-│       ├── NotFoundPage.test.jsx        # 404 page rendering & navigation (1 test)
-│       ├── ProjectsPage.test.jsx        # Repository dashboard, filters, sync, tabs & PR tests (15 tests)
-│       ├── ProtectedRoute.test.jsx      # Auth route guard & redirect tests (5 tests)
-│       ├── RunsPage.test.jsx            # Agent execution guide & runs list tests (3 tests)
-│       ├── SettingsPage.test.jsx        # Profile, CLI sessions, revoke & API gateway tests (5 tests)
-│       ├── systemApi.test.js            # System health probe tests (3 tests)
-│       └── uiSlice.test.js              # Redux UI state slice tests (5 tests)
+│       ├── AccountLinkingModal.test.jsx # Account linking & credential merge flow tests
+│       ├── api.test.js                  # Axios configuration, interceptor & retry tests
+│       ├── AppLayout.test.jsx           # App layout navigation & shell tests
+│       ├── ApprovalsPage.test.jsx       # Approvals page tabs, policy matrix & pending badges
+│       ├── authApi.test.js              # Dedicated authApi endpoint & sync tests
+│       ├── authSlice.test.js            # Redux auth slice reducers & actions
+│       ├── Button.test.jsx              # Button variants & state tests
+│       ├── CliAuthConsentPage.test.jsx  # CLI PKCE authorization consent tests
+│       ├── DashboardPage.test.jsx       # Live telemetry, metrics, activity & refresh tests
+│       ├── env.test.js                  # Environment configuration validation
+│       ├── ErrorBoundary.test.jsx       # Crash capture & fallback rendering
+│       ├── errorHandler.test.js         # DRF error envelope normalization
+│       ├── firebase.test.js             # Firebase auth provider & token tests
+│       ├── GitHubIntegrationCard.test.jsx # GitHub App connect & disconnect flow tests
+│       ├── HistoryPage.test.jsx         # Immutable audit log search, filter & copy tests
+│       ├── InspectionReportViewer.test.jsx # Report rendering, verified GitHub commit links & findings
+│       ├── Modal.test.jsx               # HTML5 native dialog modal tests
+│       ├── NotFoundPage.test.jsx        # 404 page rendering & navigation
+│       ├── ProjectsPage.test.jsx        # Repository dashboard, filters, sync, tabs & PR tests
+│       ├── ProjectsPageIntelligence.test.jsx # Intelligence tab normalization, hybrid RAG search & degraded notice tests
+│       ├── ProtectedRoute.test.jsx      # Auth route guard & redirect tests
+│       ├── RunDetailPage.test.jsx       # Run detail page, 4-tab navigation, telemetry & SSE tests
+│       ├── RunObservabilityPanel.test.jsx # 12-stage stepper, telemetry, SSE stream & log tests
+│       ├── RunsPage.test.jsx            # Aggregate metrics banner, URL sync, scope & filtering tests
+│       ├── SettingsPage.test.jsx        # Profile, CLI sessions, revoke & API gateway tests
+│       ├── systemApi.test.js            # System health probe tests
+│       └── uiSlice.test.js              # Redux UI state slice tests
 │
 ├── packages/
 │   └── shared/                          # Shared code across services (empty)
@@ -373,11 +493,11 @@ nex - ai software engineer/
 | **Frontend State** | Redux Toolkit | 2.6.0 | **Operational & Verified** |
 | **Frontend Routing** | React Router DOM | 6.29.0 | **Operational & Verified** |
 | **Frontend HTTP Client**| Axios | 1.8.1 | **Operational & Verified** |
-| **Frontend Test Runner**| Vitest + RTL | 3.0.6 / 16.2.0 | **27/27 Tests Passed** |
+| **Frontend Test Runner**| Vitest + RTL | 3.0.6 / 16.2.0 | **161/161 Tests Passed (27 files)** |
 | **Python Base Image** | python:3.12.11-slim-bookworm | 3.12.11 | Pinned in both Dockerfiles |
 | **Linter/Formatter** | Ruff | ≥ 0.11, < 1.0 | Configured in pyproject.toml |
 | **Type Checker** | mypy | ≥ 1.15, < 2.0 | Configured in pyproject.toml |
-| **Test Runner** | pytest / Django test runner | ≥ 8.3 / Django 5.2 | **95/95 Tests Passed** |
+| **Test Runner** | pytest / Django test runner | ≥ 8.3 / Django 5.2 | **872 Tests Passed Across Stack** |
 
 ---
 
@@ -927,20 +1047,42 @@ All checks directly verified against running containers and test suites:
 | 57| Sensitive File & Secret Audit | `nex security` | `nex security` | **PASSED** | Identifies `.env*`, keys, and loose permissions |
 | 58| Safe Config Mutation & Masking| `nex config show/get/set` | `nex config get/set` | **PASSED** | Redacts sensitive secrets; enforces 0o600 permissions |
 | 59| CLI Code Quality & Typing     | `ruff`, `mypy` | `ruff check/format`, `mypy cli/` | **PASSED** | 0 lint errors, 37 formatted files, 0 typing issues |
-| 60| CLI Automated Pytest Suite    | `cli/tests/` (59 tests) | `pytest cli/tests/` | **PASSED** | **59/59 tests passed** (8 test files, 2.09s) |
-| 61| Django Backend Test Suite     | `apps/backend/` (139 tests) | `python manage.py test` | **PASSED** | **139/139 tests passed** (all apps, 0.49s) |
-| 62| Agent Runtime Pytest Suite    | `apps/agent-runtime/` (34 tests) | `pytest` | **PASSED** | **34/34 tests passed** (8 test modules, 0.11s) |
+| 60| Django Backend Test Suite     | `apps/backend/` (345 tests) | `python manage.py test` | **PASSED** | **345/345 tests passed** (pgvector CosineDistance, FTS GIN, RRF, reuse, auth, 8.90s) |
+| 61| Agent Runtime Pytest Suite    | `apps/agent-runtime/` (178 tests) | `pytest` | **PASSED** | **176 passed, 2 skipped** (external opt-in OpenAI live skipped, 2.54s) |
+| 62| React Frontend Test Suite     | `frontend/tests/` (161 tests)| `npm --prefix frontend test` | **PASSED** | **161/161 tests passed** (27 test files) |
+| 63| Python CLI Test Suite         | `cli/tests/` (190 tests)     | `pytest cli/tests/` | **PASSED** | **190/190 tests passed** (19 test files) |
+| 64| Combined Platform Test Suite  | All layers (874 defined)     | Full verification suite | **PASSED** | **872 verified tests passing, 2 skipped** (0 failures, 100% green) |
+| 65| CLI Type Safety (MyPy)        | `cli/` (56 source files)     | `mypy cli/`             | **PASSED** | 0 typing issues in 56 source files |
+| 66| Runtime Type Safety (MyPy)    | `apps/agent-runtime/app/`    | `mypy --explicit-package-bases` | **PASSED** | 0 typing issues in 46 source files |
+| 67| Linter & Code Style (Ruff)    | Step 15 modified Python files| `ruff check`            | **PASSED** | All checks passed, 0 errors across modified files |
+| 68| React Production Build        | `frontend/` (Vite SPA)       | `npm run build`         | **PASSED** | Clean production bundle generated in 1.86s |
+| 69| Hybrid RAG & Security Checks  | PostgreSQL, Nginx, Runtime   | Live integration checks | **PASSED** | HNSW + GIN indexes active, Nginx HTTP 403 on `/api/v1/internal/`, `/embed-query/` auth 401/422 & live RRF query verified |
 
 ---
 
-## 14. Known Limitations & Remaining Work
+## 14. Phase Completion & Remaining Production Checklist
 
-1. **Authentication Classes (Step 5B):** DRF `DEFAULT_AUTHENTICATION_CLASSES` and `DEFAULT_PERMISSION_CLASSES` are prepared and will be activated once the custom user and authentication service are implemented in Step 5B.
-2. **Agent Workflows & Tool Execution (Step 6B+):** LangGraph workflow definitions, prompt execution pipelines, repository analyzers, and disposable sandbox runners will be integrated onto the Step 6A/6F foundation.
-3. **mTLS for Inter-Service Communication:** In high-security multi-host deployments, mutual TLS (mTLS) with short-lived X.509 client certificates can supplement or supersede shared-secret authentication.
-4. **Redis Config Deployment Automation:** While `redis.conf.template` exists and `REDISCLI_AUTH` is used for health checks, automated generation and mounting of `redis.conf` in production environments remains a deployment orchestration task.
-5. **TLS Termination:** Nginx is prepared for TLS reverse proxying, but production SSL certificate provisioning (via Let's Encrypt or Cloud Load Balancer) must be configured prior to public launch.
+With **Step 15 (RAG & pgvector Hybrid Retrieval)** completed, all core phases and intelligence layers of the NEX Platform are implemented and fully verified:
+- **Phase 1**: Django AgentRun Management & Lifecycle Persistence
+- **Phase 2**: FastAPI Execution Coordinator & Distributed Claims
+- **Phase 3**: LangGraph Workflow Engine & Checkpointing
+- **Phase 4**: `nex inspect` Codebase Intelligence Workflow
+- **Phase 5**: Events, Streaming & Observability Infrastructure
+- **Phase 6**: CLI and Frontend Agent Execution Integration
+- **Phase 7**: React Runs Dashboard & Report Viewers
+- **Phase 8**: Production Hardening, Security Audits & Scale Limits
+- **Step 13**: Production-Grade LangGraph Foundation (Centralized OpenAI, State Safety, Human Approval Gate)
+- **Step 14**: Repository Intelligence (pgvector, AST Parsers, Dependency Cycles, Blast Radius, CLI `nex repo`, React Intelligence Tab)
+- **Step 15**: RAG & pgvector Hybrid Retrieval (pgvector CosineDistance, PostgreSQL FTS GinIndex, Reciprocal Rank Fusion RRF k=60, Hardened Embeddings & Chunk Reuse/Backfill, LangGraph `retriever.py`, Internal Auth & Run Isolation)
+
+### Production Deployment Checklist
+
+1. **TLS Termination:** Place a TLS-terminating reverse proxy (Cloudflare, AWS ALB, GCP HTTPS LB) in front of Nginx to terminate SSL/TLS before traffic reaches Nginx on port 80.
+2. **Secrets Provisioning:** Generate cryptographically secure values for `DJANGO_SECRET_KEY`, `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, and `INTERNAL_SERVICE_SECRET`. Never commit `.env` to version control.
+3. **mTLS for Multi-Host Inter-Service Communication:** In distributed multi-host deployments, mutual TLS (mTLS) with short-lived X.509 client certificates can supplement or supersede shared-secret authentication.
+4. **Automated Event Pruning:** Schedule periodic pruning of completed/failed `AgentRunEvent` and checkpoint records according to organization retention policies (default: 90 days for runs, 30 days for checkpoints).
+5. **pgvector Index Optimization:** Regularly monitor `RepositoryIndex` generations and run `VACUUM ANALYZE` on `CodeChunk` tables to maintain HNSW vector index recall accuracy and performance.
 
 ---
 
-*Last updated: 2026-11-01*
+*Last updated: 2026-12-01 (Step 15 RAG & pgvector Hybrid Retrieval Complete)*

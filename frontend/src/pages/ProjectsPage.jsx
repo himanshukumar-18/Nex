@@ -37,7 +37,73 @@ import {
   Plus,
   ArrowRight,
   GitCommit,
+  Brain,
+  Layers,
+  Network,
+  Activity,
+  FileCode,
+  Play,
+  AlertTriangle,
 } from 'lucide-react';
+
+/**
+ * Normalize backend RepositoryIntelligenceOverview payloads and legacy UI test shapes
+ * into a unified view-model without losing backwards compatibility.
+ */
+function normalizeIntelligenceOverview(raw) {
+  if (!raw) return null;
+  const rawStatus = String(raw.status || raw.index_status || 'not_indexed').toLowerCase();
+  const normalizedStatus = rawStatus === 'ready' || rawStatus === 'completed' ? 'completed' : rawStatus;
+  const displayStatus = raw.index_status
+    ? String(raw.index_status).toUpperCase()
+    : rawStatus.toUpperCase();
+
+  const disc = raw.discovery_summary || {};
+  let languagesMap = raw.structure?.languages ?? disc.languages ?? {};
+  if (Array.isArray(languagesMap)) {
+    languagesMap = Object.fromEntries(languagesMap.map((lang) => [String(lang), null]));
+  }
+
+  const structure = raw.structure || {
+    languages: languagesMap,
+    frameworks: disc.frameworks || [],
+    entry_points: disc.entry_points || [],
+  };
+
+  let archObj = raw.architecture;
+  if (!archObj) {
+    if (Array.isArray(raw.architecture_layers)) {
+      archObj = Object.fromEntries(
+        raw.architecture_layers.map((layer) => [
+          layer.layer_name || layer.title || 'layer',
+          { file_count: (layer.evidence_files || []).length || layer.file_count || 0 },
+        ])
+      );
+    } else {
+      archObj = {};
+    }
+  }
+
+  const stats = raw.stats || {
+    total_files: raw.total_files || 0,
+    total_symbols: raw.total_symbols || 0,
+    total_dependencies: raw.total_dependencies || 0,
+    total_chunks: raw.total_chunks || 0,
+    embedded_chunks: raw.embedded_chunks ?? raw.total_chunks ?? 0,
+  };
+
+  return {
+    ...raw,
+    status: normalizedStatus,
+    displayStatus,
+    stats,
+    structure: {
+      ...structure,
+      languages: languagesMap,
+    },
+    architecture: archObj,
+  };
+}
 
 export function ProjectsPage() {
   const navigate = useNavigate();
@@ -80,7 +146,36 @@ export function ProjectsPage() {
   const [creatingPr, setCreatingPr] = useState(false);
   const [prError, setPrError] = useState(null);
 
-  // Load operations and pull requests when selected repository changes
+  // Repository Intelligence State
+  const [repoIntelligence, setRepoIntelligence] = useState(null);
+  const [intelLoading, setIntelLoading] = useState(false);
+  const [intelIndexing, setIntelIndexing] = useState(false);
+  const [intelSearchQuery, setIntelSearchQuery] = useState('');
+  const [intelSymbolType, setIntelSymbolType] = useState('all');
+  const [intelSearchMode, setIntelSearchMode] = useState('hybrid');
+  const [intelSearchResults, setIntelSearchResults] = useState(null);
+  const [intelSearchMeta, setIntelSearchMeta] = useState(null);
+  const [intelSearchError, setIntelSearchError] = useState(null);
+  const [intelSearching, setIntelSearching] = useState(false);
+  const [impactInputFiles, setImpactInputFiles] = useState('');
+  const [impactResult, setImpactResult] = useState(null);
+  const [impactLoading, setImpactLoading] = useState(false);
+  const [impactError, setImpactError] = useState(null);
+
+  const loadIntelligence = useCallback(async (repoId) => {
+    if (!repoId) return;
+    setIntelLoading(true);
+    try {
+      const data = await repositoryApi.getRepoIntelligence(repoId);
+      setRepoIntelligence(normalizeIntelligenceOverview(data));
+    } catch {
+      setRepoIntelligence(null);
+    } finally {
+      setIntelLoading(false);
+    }
+  }, []);
+
+  // Load operations, pull requests, and intelligence when selected repository changes
   useEffect(() => {
     if (selectedRepo?.id) {
       setModalTab('overview');
@@ -92,6 +187,18 @@ export function ProjectsPage() {
       setNewPrHead('');
       setNewPrBase(selectedRepo.default_branch || 'main');
       setNewPrDraft(false);
+
+      // Reset intelligence state
+      setIntelSearchQuery('');
+      setIntelSearchResults(null);
+      setIntelSearchMeta(null);
+      setIntelSearchError(null);
+      setImpactInputFiles('');
+      setImpactResult(null);
+      setImpactError(null);
+
+      // Load intelligence
+      loadIntelligence(selectedRepo.id);
 
       // Load operations
       setOperationsLoading(true);
@@ -115,8 +222,9 @@ export function ProjectsPage() {
     } else {
       setRepoOperations([]);
       setPullRequests([]);
+      setRepoIntelligence(null);
     }
-  }, [selectedRepo]);
+  }, [selectedRepo, loadIntelligence]);
 
   // Load initial data
   const loadData = useCallback(async () => {
@@ -242,6 +350,100 @@ export function ProjectsPage() {
       setPrError(err?.response?.data?.message || err?.response?.data?.detail || 'Failed to publish pull request to GitHub.');
     } finally {
       setCreatingPr(false);
+    }
+  };
+
+  // Intelligence action handlers
+  const handleTriggerIndex = async (force = false) => {
+    if (!selectedRepo?.id) return;
+    try {
+      setIntelIndexing(true);
+      await repositoryApi.triggerRepoIndex(selectedRepo.id, {
+        reindex: force,
+        force,
+        inventory_complete: false,
+      });
+      setNotification(`Index triggered for ${selectedRepo.name}. Analyzing symbols and dependencies...`);
+      await loadIntelligence(selectedRepo.id);
+    } catch (err) {
+      setNotification(
+        `Failed to trigger index: ${err?.response?.data?.detail || err?.response?.data?.message || err.message}`
+      );
+    } finally {
+      setIntelIndexing(false);
+    }
+  };
+
+  const handleSearchIntelligence = async (e) => {
+    if (e) e.preventDefault();
+    if (!selectedRepo?.id || !intelSearchQuery.trim()) return;
+    try {
+      setIntelSearching(true);
+      setIntelSearchError(null);
+      const params = {
+        q: intelSearchQuery.trim(),
+        mode: intelSearchMode,
+        type: 'all',
+        limit: 15,
+      };
+      if (intelSymbolType && intelSymbolType !== 'all') {
+        params.symbol_type = intelSymbolType;
+      }
+      const res = await repositoryApi.searchRepoIntelligence(selectedRepo.id, params);
+      const normalizedResults = Array.isArray(res) ? res : res?.results || [];
+      setIntelSearchResults(normalizedResults);
+      setIntelSearchMeta(
+        Array.isArray(res)
+          ? {
+              modeRequested: intelSearchMode,
+              modeUsed: intelSearchMode,
+              degraded: false,
+              degradedReason: null,
+            }
+          : {
+              modeRequested: res?.retrieval_mode || intelSearchMode,
+              modeUsed: res?.retrieval_mode_used || res?.retrieval_mode || intelSearchMode,
+              degraded: Boolean(res?.degraded),
+              degradedReason: res?.degraded_reason || null,
+              retrievalSummary: res?.retrieval_summary || null,
+            }
+      );
+    } catch (err) {
+      const msg =
+        err?.response?.data?.message ||
+        err?.response?.data?.detail ||
+        err?.response?.data?.error ||
+        err.message ||
+        'Repository search failed.';
+      setNotification(`Search error: ${msg}`);
+      setIntelSearchError(msg);
+      setIntelSearchMeta(null);
+      setIntelSearchResults([]);
+    } finally {
+      setIntelSearching(false);
+    }
+  };
+
+  const handleAnalyzeImpact = async (e) => {
+    if (e) e.preventDefault();
+    if (!selectedRepo?.id || !impactInputFiles.trim()) return;
+    try {
+      setImpactLoading(true);
+      setImpactError(null);
+      const files = impactInputFiles
+        .split(/[\n,]+/)
+        .map((f) => f.trim())
+        .filter(Boolean);
+      const res = await repositoryApi.analyzeImpact(selectedRepo.id, {
+        changed_files: files,
+      });
+      setImpactResult(res);
+    } catch (err) {
+      setImpactError(
+        err?.response?.data?.detail || err?.response?.data?.message || 'Impact analysis failed.'
+      );
+    } finally {
+      setImpactLoading(false);
     }
   };
 
@@ -621,6 +823,32 @@ export function ProjectsPage() {
                   <Badge variant="cyan" size="sm">
                     {pullRequests.length}
                   </Badge>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setModalTab('intelligence')}
+                  className={`px-3 py-1.5 text-xs font-mono font-semibold rounded transition-colors flex items-center gap-1.5 ${
+                    modalTab === 'intelligence'
+                      ? 'bg-accent-secondary/15 text-accent-secondary border border-accent-secondary/40'
+                      : 'text-text-secondary hover:text-text-primary'
+                  }`}
+                >
+                  <Brain className="w-3.5 h-3.5" />
+                  <span>INTELLIGENCE</span>
+                  {repoIntelligence?.status && (
+                    <Badge
+                      variant={
+                        repoIntelligence.status === 'completed'
+                          ? 'success'
+                          : repoIntelligence.status === 'indexing'
+                          ? 'warning'
+                          : 'default'
+                      }
+                      size="sm"
+                    >
+                      {repoIntelligence.status === 'completed' ? 'ACTIVE' : repoIntelligence.status.toUpperCase()}
+                    </Badge>
+                  )}
                 </button>
               </div>
 
@@ -1133,6 +1361,500 @@ export function ProjectsPage() {
                     })}
                   </div>
                 )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 4: REPOSITORY INTELLIGENCE */}
+        {modalTab === 'intelligence' && (
+          <div className="flex flex-col gap-4">
+            {/* Indexing Status Header */}
+            <div className="flex items-center justify-between p-3 bg-bg-secondary rounded border border-border">
+              <div className="flex items-center gap-3">
+                <div className="p-2 bg-accent-secondary/10 border border-accent-secondary/30 rounded">
+                  <Brain className="w-5 h-5 text-accent-secondary" />
+                </div>
+                <div className="flex flex-col">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-text-primary text-xs uppercase tracking-wide">
+                      Repository Intelligence Index
+                    </span>
+                    <Badge
+                      variant={
+                        repoIntelligence?.status === 'completed'
+                          ? 'success'
+                          : repoIntelligence?.status === 'indexing'
+                          ? 'warning'
+                          : repoIntelligence?.status === 'failed'
+                          ? 'danger'
+                          : 'default'
+                      }
+                      size="sm"
+                    >
+                      {(repoIntelligence?.displayStatus || repoIntelligence?.status || 'NOT_INDEXED').toUpperCase()}
+                    </Badge>
+                    {repoIntelligence?.index_version > 0 && (
+                      <Badge variant="outline" size="sm">
+                        v{repoIntelligence.index_version}
+                      </Badge>
+                    )}
+                  </div>
+                  <span className="text-[10px] text-text-secondary">
+                    {repoIntelligence?.last_indexed_at
+                      ? `Last indexed ${new Date(repoIntelligence.last_indexed_at).toLocaleString()}`
+                      : 'Code intelligence not yet generated.'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => loadIntelligence(selectedRepo.id)}
+                  disabled={intelLoading}
+                  icon={<RefreshCw className={`w-3 h-3 ${intelLoading ? 'animate-spin' : ''}`} />}
+                >
+                  Refresh
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => handleTriggerIndex(false)}
+                  disabled={intelIndexing || repoIntelligence?.status === 'indexing'}
+                  icon={intelIndexing ? <LoadingSpinner size="sm" /> : <Play className="w-3 h-3" />}
+                >
+                  {intelIndexing || repoIntelligence?.status === 'indexing'
+                    ? 'Indexing...'
+                    : repoIntelligence?.status === 'completed'
+                    ? 'Reindex'
+                    : 'Start Indexing'}
+                </Button>
+              </div>
+            </div>
+
+            {intelLoading ? (
+              <div className="flex items-center justify-center p-8">
+                <LoadingSpinner size="md" />
+                <span className="ml-2 text-text-secondary text-xs">Loading intelligence data...</span>
+              </div>
+            ) : !repoIntelligence || ['pending', 'not_indexed', 'failed'].includes(repoIntelligence.status) ? (
+              <div className="p-6 bg-bg-secondary rounded border border-border text-center flex flex-col items-center gap-3">
+                <Brain className="w-10 h-10 text-text-secondary/40" />
+                <div className="flex flex-col gap-1 max-w-md">
+                  <span className="font-semibold text-text-primary text-xs uppercase">
+                    {repoIntelligence?.status === 'failed'
+                      ? 'Indexing Failed'
+                      : 'Codebase Intelligence Unindexed'}
+                  </span>
+                  <p className="text-[11px] text-text-secondary">
+                    {repoIntelligence?.status === 'failed'
+                      ? `Error: ${repoIntelligence.error_message || 'Unknown failure'}. Click Reindex to retry.`
+                      : 'Index this repository to extract AST code symbols (classes, functions, methods), analyze dependency trees, detect circular imports, and run semantic vector search.'}
+                  </p>
+                </div>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => handleTriggerIndex(true)}
+                  disabled={intelIndexing}
+                  icon={<Play className="w-3.5 h-3.5" />}
+                >
+                  {intelIndexing ? 'Indexing...' : 'Index Codebase Now'}
+                </Button>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-4">
+                {/* Stats Grid */}
+                <div className="grid grid-cols-4 gap-3">
+                  <div className="p-2.5 bg-bg-secondary rounded border border-border flex flex-col gap-0.5">
+                    <span className="text-[10px] text-text-secondary uppercase">INDEXED FILES</span>
+                    <span className="text-sm font-bold text-text-primary">
+                      {repoIntelligence.stats?.total_files || 0}
+                    </span>
+                  </div>
+                  <div className="p-2.5 bg-bg-secondary rounded border border-border flex flex-col gap-0.5">
+                    <span className="text-[10px] text-text-secondary uppercase">AST SYMBOLS</span>
+                    <span className="text-sm font-bold text-accent-secondary">
+                      {repoIntelligence.stats?.total_symbols || 0}
+                    </span>
+                  </div>
+                  <div className="p-2.5 bg-bg-secondary rounded border border-border flex flex-col gap-0.5">
+                    <span className="text-[10px] text-text-secondary uppercase">DEPENDENCIES</span>
+                    <span className="text-sm font-bold text-text-primary">
+                      {repoIntelligence.stats?.total_dependencies || 0}
+                    </span>
+                  </div>
+                  <div className="p-2.5 bg-bg-secondary rounded border border-border flex flex-col gap-0.5">
+                    <span className="text-[10px] text-text-secondary uppercase">VECTOR CHUNKS</span>
+                    <span className="text-sm font-bold text-accent-highlight">
+                      {repoIntelligence.stats?.embedded_chunks ?? repoIntelligence.stats?.total_chunks ?? 0}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Structure & Architecture Overview */}
+                <div className="grid grid-cols-2 gap-3">
+                  {/* Languages & Frameworks */}
+                  <div className="p-3 bg-bg-secondary rounded border border-border flex flex-col gap-2">
+                    <span className="text-[11px] font-semibold text-text-secondary uppercase tracking-wide flex items-center gap-1.5">
+                      <FileCode className="w-3.5 h-3.5 text-accent-secondary" />
+                      Languages & Frameworks
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {Object.keys(repoIntelligence.structure?.languages || {}).map((lang) => (
+                        <Badge key={lang} variant="cyan" size="sm">
+                          {repoIntelligence.structure.languages[lang] !== null
+                            ? `${lang} (${repoIntelligence.structure.languages[lang]} files)`
+                            : lang}
+                        </Badge>
+                      ))}
+                      {(repoIntelligence.structure?.frameworks || []).map((fw) => (
+                        <Badge key={fw} variant="accent" size="sm">
+                          {fw}
+                        </Badge>
+                      ))}
+                      {Object.keys(repoIntelligence.structure?.languages || {}).length === 0 && (
+                        <span className="text-[10px] text-text-secondary">None detected</span>
+                      )}
+                    </div>
+                    {repoIntelligence.structure?.entry_points?.length > 0 && (
+                      <div className="pt-2 border-t border-border flex flex-col gap-1">
+                        <span className="text-[10px] text-text-secondary uppercase">Entry Points:</span>
+                        <div className="flex flex-wrap gap-1">
+                          {repoIntelligence.structure.entry_points.map((ep) => (
+                            <span
+                              key={ep}
+                              className="text-[10px] font-mono text-accent-secondary bg-bg-primary px-1.5 py-0.5 rounded border border-border"
+                            >
+                              {ep}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Architecture Layers */}
+                  <div className="p-3 bg-bg-secondary rounded border border-border flex flex-col gap-2">
+                    <span className="text-[11px] font-semibold text-text-secondary uppercase tracking-wide flex items-center gap-1.5">
+                      <Layers className="w-3.5 h-3.5 text-accent-highlight" />
+                      Architecture Layers
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {Object.entries(repoIntelligence.architecture || {}).map(([layer, info]) => (
+                        <div
+                          key={layer}
+                          className="p-1.5 bg-bg-primary rounded border border-border flex items-center justify-between text-[10px]"
+                        >
+                          <span className="uppercase font-semibold text-text-primary">{layer}</span>
+                          <Badge variant="outline" size="sm">
+                            {info.file_count || 0} files
+                          </Badge>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Circular Dependencies Alert (if any) */}
+                {repoIntelligence.circular_dependencies?.length > 0 && (
+                  <div className="p-3 bg-status-danger/10 border border-status-danger/30 rounded flex flex-col gap-2">
+                    <div className="flex items-center gap-2 text-status-danger font-semibold text-[11px]">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>{repoIntelligence.circular_dependencies.length} Circular Dependency Cycle(s) Detected</span>
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      {repoIntelligence.circular_dependencies.map((c, i) => (
+                        <div
+                          key={i}
+                          className="text-[10px] font-mono text-status-danger/90 bg-bg-primary/50 p-1.5 rounded"
+                        >
+                          {c.cycle?.join(' → ')}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Hybrid Code & Symbol Search */}
+                <div role="search" className="p-3.5 bg-bg-secondary rounded border border-border flex flex-col gap-3">
+                  <div className="flex items-center justify-between">
+                    <h3
+                      id="intel-search-heading"
+                      className="text-[11px] font-semibold text-text-primary uppercase tracking-wide flex items-center gap-1.5"
+                    >
+                      <Search className="w-3.5 h-3.5 text-accent-secondary" aria-hidden="true" />
+                      Search Code & AST Symbols
+                    </h3>
+                    <span className="text-[10px] text-text-secondary">
+                      pgvector semantic + PostgreSQL FTS + RRF
+                    </span>
+                  </div>
+
+                  <form
+                    onSubmit={handleSearchIntelligence}
+                    aria-labelledby="intel-search-heading"
+                    className="flex flex-wrap gap-2"
+                  >
+                    <label htmlFor="intel-search-query" className="sr-only">
+                      Search repository code and symbols
+                    </label>
+                    <Input
+                      id="intel-search-query"
+                      name="q"
+                      type="search"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      enterKeyHint="search"
+                      placeholder="Search functions, classes, docstrings, or concepts..."
+                      value={intelSearchQuery}
+                      onChange={(e) => setIntelSearchQuery(e.target.value)}
+                      className="font-mono text-xs flex-1 min-w-[200px]"
+                    />
+                    <label htmlFor="intel-search-mode" className="sr-only">
+                      Retrieval mode
+                    </label>
+                    <select
+                      id="intel-search-mode"
+                      name="mode"
+                      value={intelSearchMode}
+                      onChange={(e) => setIntelSearchMode(e.target.value)}
+                      aria-label="Retrieval mode"
+                      className="bg-bg-primary border border-border rounded px-2 text-xs text-text-primary font-mono focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent-secondary focus-visible:outline-offset-2"
+                    >
+                      <option value="hybrid">HYBRID (RRF)</option>
+                      <option value="semantic">SEMANTIC</option>
+                      <option value="lexical">LEXICAL (FTS)</option>
+                    </select>
+                    <label htmlFor="intel-symbol-type" className="sr-only">
+                      Filter by symbol type
+                    </label>
+                    <select
+                      id="intel-symbol-type"
+                      name="symbol_type"
+                      value={intelSymbolType}
+                      onChange={(e) => setIntelSymbolType(e.target.value)}
+                      aria-label="Filter by symbol type"
+                      className="bg-bg-primary border border-border rounded px-2 text-xs text-text-primary font-mono focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent-secondary focus-visible:outline-offset-2"
+                    >
+                      <option value="all">ALL TYPES</option>
+                      <option value="class">CLASSES</option>
+                      <option value="function">FUNCTIONS</option>
+                      <option value="method">METHODS</option>
+                    </select>
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="sm"
+                      disabled={intelSearching || !intelSearchQuery.trim()}
+                      icon={intelSearching ? <LoadingSpinner size="sm" /> : <Search className="w-3.5 h-3.5" />}
+                    >
+                      {intelSearching ? 'Searching...' : 'Search'}
+                    </Button>
+                  </form>
+
+                  {/* Explicit error alert */}
+                  {intelSearchError && (
+                    <div
+                      role="alert"
+                      className="p-2 bg-status-danger/10 border border-status-danger/30 rounded text-[11px] text-status-danger flex items-center gap-2"
+                    >
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>{intelSearchError}</span>
+                    </div>
+                  )}
+
+                  {/* Explicit degraded banner when semantic fallback occurred */}
+                  {intelSearchMeta?.degraded && (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="p-2 bg-status-warning/10 border border-status-warning/30 rounded text-[11px] text-status-warning flex items-center gap-2"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        Semantic vector search degraded ({intelSearchMeta.modeUsed} fallback):{' '}
+                        {intelSearchMeta.degradedReason || 'Query embedding unavailable'}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Search Results */}
+                  {intelSearchResults !== null && !intelSearchError && (
+                    <div className="flex flex-col gap-2 pt-2 border-t border-border">
+                      <div className="flex items-center justify-between" role="status" aria-live="polite">
+                        <span className="text-[10px] text-text-secondary uppercase">
+                          {intelSearchResults.length} result(s) found
+                          {intelSearchMeta?.modeUsed ? ` · mode: ${intelSearchMeta.modeUsed.toUpperCase()}` : ''}
+                        </span>
+                      </div>
+                      {intelSearchResults.length === 0 ? (
+                        <span className="text-[11px] text-text-secondary italic">
+                          No matching symbols or chunks found.
+                        </span>
+                      ) : (
+                        <ul
+                          aria-label="Search results"
+                          className="flex flex-col gap-1.5 max-h-60 overflow-y-auto list-none p-0 m-0"
+                        >
+                          {intelSearchResults.map((res, idx) => (
+                            <li
+                              key={res.id || idx}
+                              className="p-2 bg-bg-primary rounded border border-border flex flex-col gap-1 text-[11px]"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <Badge
+                                    variant={
+                                      res.result_type === 'symbol'
+                                        ? 'accent'
+                                        : 'cyan'
+                                    }
+                                    size="sm"
+                                  >
+                                    {(res.symbol_type || res.kind || res.result_type || 'code').toUpperCase()}
+                                  </Badge>
+                                  {res.retrieval_source && (
+                                    <Badge variant="outline" size="sm">
+                                      {String(res.retrieval_source).toUpperCase()}
+                                    </Badge>
+                                  )}
+                                  <span className="font-bold text-text-primary font-mono">
+                                    {res.name || res.file_path}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  {typeof res.score === 'number' && (
+                                    <span className="text-[10px] font-mono text-accent-secondary">
+                                      score {res.score.toFixed(3)}
+                                    </span>
+                                  )}
+                                  <span className="text-[10px] text-text-secondary font-mono">
+                                    {res.file_path}:{res.start_line || 1}
+                                    {res.end_line && res.end_line !== res.start_line ? `-${res.end_line}` : ''}
+                                  </span>
+                                </div>
+                              </div>
+                              {res.docstring && (
+                                <p className="text-[10px] text-text-secondary italic line-clamp-2">
+                                  {res.docstring}
+                                </p>
+                              )}
+                              {res.snippet && (
+                                <pre className="text-[10px] font-mono text-text-primary bg-bg-secondary p-1 rounded overflow-x-auto max-h-24">
+                                  {res.snippet}
+                                </pre>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Change Impact Simulator */}
+                <div className="p-3.5 bg-bg-secondary rounded border border-border flex flex-col gap-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-text-primary uppercase tracking-wide flex items-center gap-1.5">
+                      <Activity className="w-3.5 h-3.5 text-accent-highlight" />
+                      Change Impact Simulator
+                    </span>
+                    <span className="text-[10px] text-text-secondary">Downstream blast radius analysis</span>
+                  </div>
+
+                  <form onSubmit={handleAnalyzeImpact} className="flex flex-col gap-2">
+                    <Input
+                      placeholder="e.g. apps/backend/models.py, apps/api/router.py"
+                      value={impactInputFiles}
+                      onChange={(e) => setImpactInputFiles(e.target.value)}
+                      className="font-mono text-xs"
+                    />
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] text-text-secondary">
+                        Enter comma-separated file paths relative to repository root
+                      </span>
+                      <Button
+                        type="submit"
+                        variant="secondary"
+                        size="sm"
+                        disabled={impactLoading || !impactInputFiles.trim()}
+                        icon={impactLoading ? <LoadingSpinner size="sm" /> : <Network className="w-3.5 h-3.5" />}
+                      >
+                        {impactLoading ? 'Analyzing...' : 'Simulate Blast Radius'}
+                      </Button>
+                    </div>
+                  </form>
+
+                  {impactError && (
+                    <div className="p-2 bg-status-danger/10 border border-status-danger/30 rounded text-status-danger text-[11px] flex items-center gap-2">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{impactError}</span>
+                    </div>
+                  )}
+
+                  {impactResult && (
+                    <div className="p-3 bg-bg-primary rounded border border-accent-secondary/30 flex flex-col gap-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-semibold text-accent-secondary uppercase">
+                          Blast Radius Summary
+                        </span>
+                        <Badge
+                          variant={
+                            impactResult.blast_radius_score > 10
+                              ? 'danger'
+                              : impactResult.blast_radius_score > 3
+                              ? 'warning'
+                              : 'success'
+                          }
+                          size="sm"
+                        >
+                          SCORE: {impactResult.blast_radius_score || 0}
+                        </Badge>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2 text-[10px]">
+                        <div className="p-2 bg-bg-secondary rounded border border-border flex flex-col">
+                          <span className="text-text-secondary uppercase">Directly Affected</span>
+                          <span className="font-bold text-text-primary text-xs">
+                            {impactResult.affected_files?.length || 0} files
+                          </span>
+                        </div>
+                        <div className="p-2 bg-bg-secondary rounded border border-border flex flex-col">
+                          <span className="text-text-secondary uppercase">Affected Tests</span>
+                          <span className="font-bold text-status-warning text-xs">
+                            {impactResult.affected_tests?.length || 0} tests
+                          </span>
+                        </div>
+                        <div className="p-2 bg-bg-secondary rounded border border-border flex flex-col">
+                          <span className="text-text-secondary uppercase">API Boundaries</span>
+                          <span className="font-bold text-accent-highlight text-xs">
+                            {impactResult.affected_api_boundaries?.length || 0} routes
+                          </span>
+                        </div>
+                      </div>
+
+                      {impactResult.affected_files?.length > 0 && (
+                        <div className="flex flex-col gap-1 text-[10px]">
+                          <span className="text-text-secondary uppercase font-semibold">Affected Files:</span>
+                          <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto">
+                            {impactResult.affected_files.map((f) => (
+                              <span
+                                key={f}
+                                className="font-mono text-text-primary bg-bg-secondary px-1.5 py-0.5 rounded border border-border"
+                              >
+                                {f}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>

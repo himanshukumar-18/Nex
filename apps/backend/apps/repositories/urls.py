@@ -14,13 +14,20 @@ from apps.repositories.views import (
     GitHubStatusView,
     GitHubWebhookView,
     GitOperationListView,
+    RepositoryDependenciesView,
     RepositoryDetailView,
+    RepositoryImpactView,
+    RepositoryIndexStatusView,
+    RepositoryIndexTriggerView,
+    RepositoryIntelligenceOverviewView,
     RepositoryListView,
     RepositoryPullRequestDetailView,
     RepositoryPullRequestListCreateView,
     RepositoryPullRequestPreviewView,
     RepositoryPullRequestSyncView,
     RepositoryPushTokenView,
+    RepositorySearchView,
+    RepositorySymbolsView,
     RepositorySyncStatusView,
     RepositorySyncView,
 )
@@ -36,6 +43,15 @@ urlpatterns = [
     path("<uuid:id>/", RepositoryDetailView.as_view(), name="repository-detail"),
     path("<uuid:id>/operations/", GitOperationListView.as_view(), name="repository-operations"),
     path("<uuid:id>/push-token/", RepositoryPushTokenView.as_view(), name="repository-push-token"),
+
+    # Repository Intelligence (Step 14)
+    path("<uuid:id>/index/", RepositoryIndexTriggerView.as_view(), name="repository-index-trigger"),
+    path("<uuid:id>/index/status/", RepositoryIndexStatusView.as_view(), name="repository-index-status"),
+    path("<uuid:id>/intelligence/", RepositoryIntelligenceOverviewView.as_view(), name="repository-intelligence-overview"),
+    path("<uuid:id>/intelligence/search/", RepositorySearchView.as_view(), name="repository-intelligence-search"),
+    path("<uuid:id>/intelligence/symbols/", RepositorySymbolsView.as_view(), name="repository-intelligence-symbols"),
+    path("<uuid:id>/intelligence/dependencies/", RepositoryDependenciesView.as_view(), name="repository-intelligence-dependencies"),
+    path("<uuid:id>/intelligence/impact/", RepositoryImpactView.as_view(), name="repository-intelligence-impact"),
 
     # Pull Request Integration (Phase 5)
     path("<uuid:id>/pulls/", RepositoryPullRequestListCreateView.as_view(), name="repository-pulls-list"),

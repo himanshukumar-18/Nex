@@ -13,13 +13,13 @@ Normalizes all API error responses into the consistent NEX format:
 
 import logging
 from typing import Any
+
+from app.core.config import settings
+from app.core.logging import get_correlation_id
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import JSONResponse
-
-from app.core.config import settings
-from app.core.logging import get_correlation_id
 
 logger = logging.getLogger("agent_runtime.exceptions")
 

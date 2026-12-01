@@ -121,3 +121,101 @@ def test_client_response_error_normalization() -> None:
 
         assert exc_info.value.status_code == 500
         assert exc_info.value.code == "INTERNAL_ERROR"
+
+
+def test_create_run_and_actions() -> None:
+    """Ensure run creation, context upload, dispatch, and cancel send expected requests."""
+    client = NexDjangoClient(base_url="http://localhost:8080/api/v1")
+
+    with patch.object(client, "request") as mock_req:
+        mock_req.return_value = {"id": "run-123", "status": "queued"}
+
+        # create_run
+        res = client.create_run(
+            command="inspect",
+            title="Inspect repo",
+            task_description="Analyze code",
+            target_path="apps/backend",
+            commit_sha="abcdef1",
+            config={"detail_level": "standard"},
+            repository="00000000-0000-0000-0000-000000000001",
+        )
+        assert res["id"] == "run-123"
+        mock_req.assert_called_with(
+            "POST",
+            "/agent-runs/",
+            json={
+                "command": "inspect",
+                "title": "Inspect repo",
+                "task_description": "Analyze code",
+                "source": "cli",
+                "target_path": "apps/backend",
+                "commit_sha": "abcdef1",
+                "config": {"detail_level": "standard"},
+                "auto_dispatch": False,
+                "repository": "00000000-0000-0000-0000-000000000001",
+            },
+        )
+
+        # upload_run_context
+        mock_req.return_value = {"status": "uploaded"}
+        res2 = client.upload_run_context("run-123", {"total_files": 5})
+        assert res2["status"] == "uploaded"
+        mock_req.assert_called_with(
+            "POST", "/agent-runs/run-123/context/", json={"total_files": 5}
+        )
+
+        # dispatch_run
+        mock_req.return_value = {"status": "running"}
+        res3 = client.dispatch_run("run-123")
+        assert res3["status"] == "running"
+        mock_req.assert_called_with("POST", "/agent-runs/run-123/dispatch/", json={})
+
+        # cancel_run
+        mock_req.return_value = {"status": "cancelled"}
+        res4 = client.cancel_run("run-123")
+        assert res4["status"] == "cancelled"
+        mock_req.assert_called_with("POST", "/agent-runs/run-123/cancel/", json={})
+
+
+def test_poll_run_until_complete() -> None:
+    """Ensure poll_run_until_complete polls until terminal status is reached."""
+    client = NexDjangoClient(base_url="http://localhost:8080/api/v1")
+
+    poll_states = [
+        {"id": "run-123", "status": "running"},
+        {"id": "run-123", "status": "running"},
+        {"id": "run-123", "status": "completed", "result": {"summary": "done"}},
+    ]
+
+    poll_callbacks: list[str] = []
+
+    with patch.object(client, "get_run", side_effect=poll_states):
+        with patch("time.sleep", return_value=None):
+            result = client.poll_run_until_complete(
+                "run-123",
+                poll_interval=0.1,
+                timeout=5.0,
+                on_poll=lambda r: poll_callbacks.append(r["status"]),
+            )
+
+            assert result["status"] == "completed"
+            assert result["result"] == {"summary": "done"}
+            assert poll_callbacks == ["running", "running", "completed"]
+
+
+def test_poll_run_until_complete_timeout() -> None:
+    """Ensure poll_run_until_complete raises timeout error when limit exceeded."""
+    client = NexDjangoClient(base_url="http://localhost:8080/api/v1")
+
+    with patch.object(
+        client, "get_run", return_value={"id": "run-123", "status": "running"}
+    ):
+        with patch("time.sleep", return_value=None):
+            with patch("time.monotonic", side_effect=[0.0, 1.0, 5.0, 10.0]):
+                with pytest.raises(NexClientTimeoutError) as exc_info:
+                    client.poll_run_until_complete(
+                        "run-123", poll_interval=1.0, timeout=2.0
+                    )
+                assert "did not complete within 2s" in str(exc_info.value)
+

@@ -6,12 +6,12 @@ Correlation IDs from incoming requests are injected automatically into every
 log line via ContextVar. Sensitive credentials (tokens, passwords) are scrubbed.
 """
 
-from contextvars import ContextVar
 import datetime
 import json
 import logging
 import re
 import sys
+from contextvars import ContextVar
 from typing import Any
 
 # ContextVar storing the current request correlation ID across async tasks
@@ -64,7 +64,7 @@ class JSONLogFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         log_entry: dict[str, Any] = {
-            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
             "level": record.levelname,
             "logger": record.name,
             "message": scrub_sensitive_data(record.getMessage()),

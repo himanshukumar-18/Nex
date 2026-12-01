@@ -42,6 +42,7 @@ DJANGO_APPS = [
 THIRD_PARTY_APPS = [
     "rest_framework",
     "corsheaders",
+    "pgvector.django",
 ]
 
 LOCAL_APPS: list[str] = [
@@ -50,6 +51,7 @@ LOCAL_APPS: list[str] = [
     "apps.accounts",
     "apps.audit_logs",
     "apps.repositories",
+    "apps.agent_runs",
 ]
 
 INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
@@ -315,6 +317,13 @@ AGENT_RUNTIME_CONNECT_TIMEOUT: float = 3.0
 AGENT_RUNTIME_READ_TIMEOUT: float = 15.0
 AGENT_RUNTIME_WRITE_TIMEOUT: float = 10.0
 AGENT_RUNTIME_POOL_TIMEOUT: float = 5.0
+
+# ---------------------------------------------------------------------------
+# Repository Intelligence & pgvector Embedding Configuration (Step 15)
+# ---------------------------------------------------------------------------
+
+EMBEDDING_MODEL: str = env("LLM_MODEL_EMBEDDING", default="text-embedding-3-small")
+EMBEDDING_DIMENSIONS: int = env.int("EMBEDDING_DIMENSIONS", default=1536)
 
 # ---------------------------------------------------------------------------
 # Firebase Authentication & Identity Provider Configuration

@@ -12,13 +12,12 @@ and FastAPI Agent Runtime.
 
 import logging
 import secrets
-from typing import Callable, Set
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
 
 from app.core.config import settings
 from app.core.logging import get_correlation_id
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 
 logger = logging.getLogger("agent_runtime.auth")
 
@@ -27,7 +26,7 @@ AUTHORIZATION_HEADER = "authorization"
 BEARER_PREFIX = "bearer "
 
 # Endpoints exempted from service key verification (container liveness probes)
-EXEMPT_PATHS: Set[str] = {
+EXEMPT_PATHS: set[str] = {
     "/health",
     "/health/live",
 }
@@ -54,7 +53,7 @@ class InternalServiceAuthMiddleware(BaseHTTPMiddleware):
     Constant-time comparison protects against timing attacks.
     """
 
-    async def dispatch(self, request: Request, call_next: Callable[[Request], Response]) -> Response:
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         # Exempt public container liveness probes
         if request.url.path in EXEMPT_PATHS:
             return await call_next(request)

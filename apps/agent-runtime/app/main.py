@@ -2,41 +2,75 @@
 NEX Agent Runtime — FastAPI Application Entry Point.
 
 Bootstraps the dedicated internal AI execution runtime with:
-  - Modern async lifespan management (Redis connection pool & inter-service HTTP client)
+  - Modern async lifespan management (Redis, HTTP client, LangGraph checkpointer)
   - Structured JSON logging to stdout with correlation ID tracking
   - Correlation ID and request size limit middlewares
   - Centralized exception handlers for consistent normalized error envelopes
   - Liveness (/health, /health/live) and Readiness (/health/ready) health probes
   - Versioned API routing (/api/v1/)
   - Controlled security headers and disabled public documentation
+  - Phase 3: LangGraph checkpointer setup and stub workflow registration
 
 The agent-runtime is an internal service. It is reachable only within the
 Docker internal network and communicates with the Django backend.
 """
 
-from contextlib import asynccontextmanager
 import logging
-from typing import AsyncIterator, Optional
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from app.api import api_v1_router, health_router
 from app.core.auth import InternalServiceAuthMiddleware
-from app.core.config import Settings, settings as global_settings
+from app.core.config import Settings
+from app.core.config import settings as global_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.http_client import close_http_client, init_http_client
 from app.core.logging import setup_logging
 from app.core.middleware import CorrelationIdMiddleware, RequestBodyLimitMiddleware
 from app.core.redis import close_redis_pool, init_redis_pool
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 logger = logging.getLogger("agent_runtime")
+
+
+def _register_workflows() -> None:
+    """
+    Register active workflows into the global WorkflowRegistry.
+
+    Phase 4 registers the real InspectWorkflow for 'inspect'.
+    Remaining commands are registered with their Phase 3 stubs.
+    """
+    from app.agents.execution import STUB_WORKFLOWS
+    from app.agents.inspect_workflow import InspectWorkflow
+    from app.workflows.registry import workflow_registry
+
+    # Register real Phase 4 workflows
+    workflow_registry.register("inspect", InspectWorkflow())
+
+    # Register remaining stub workflows for review, fix, test, security
+    for command, workflow in STUB_WORKFLOWS.items():
+        if command != "inspect":
+            workflow_registry.register(command, workflow)
+            logger.info("Registered stub workflow for '%s' (Phase 3 placeholder)", command)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
     Manage application lifecycle startup and shutdown events.
-    Initializes and cleans up Redis and HTTP connection pools.
+
+    Startup order:
+    1. Logging setup
+    2. Redis connection pool
+    3. HTTP client pool
+    4. LangGraph checkpointer (Phase 3)
+    5. Stub workflow registration (Phase 3)
+
+    Shutdown order (reverse):
+    1. HTTP client pool
+    2. Redis connection pool
+    3. LangGraph checkpointer connection
     """
     cfg: Settings = getattr(app.state, "settings", global_settings)
     log_level = "DEBUG" if cfg.app_debug else "INFO"
@@ -48,6 +82,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await init_redis_pool()
     await init_http_client()
 
+    # Phase 3: Initialize LangGraph PostgreSQL checkpointer
+    from app.agents.checkpointer import checkpointer_manager
+
+    checkpoint_dsn: str | None = None
+    if cfg.checkpoint_database_url:
+        checkpoint_dsn = cfg.checkpoint_database_url.get_secret_value()
+
+    await checkpointer_manager.setup(
+        dsn=checkpoint_dsn,
+        checkpoint_enabled=cfg.checkpoint_enabled,
+        table_prefix=cfg.checkpoint_table_prefix,
+    )
+
+    # Phase 4: Register workflows into the WorkflowRegistry
+    _register_workflows()
+
     yield
 
     # Clean up connection pools gracefully
@@ -55,8 +105,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await close_http_client()
     await close_redis_pool()
 
+    # Phase 3: Close LangGraph checkpointer connection
+    await checkpointer_manager.close()
 
-def create_app(custom_settings: Optional[Settings] = None) -> FastAPI:
+
+def create_app(custom_settings: Settings | None = None) -> FastAPI:
     """
     Application factory for the NEX Agent Runtime.
     Allows injecting custom configuration for unit testing.

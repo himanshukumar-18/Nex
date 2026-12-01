@@ -364,3 +364,243 @@ def scan_sensitive_files(repo_root: Path) -> list[dict[str, Any]]:
         pass
 
     return findings
+
+
+def is_binary_file(path: Path) -> bool:
+    """Check if file appears to be binary by testing the first 1024 bytes for null bytes."""
+    try:
+        with open(path, "rb") as f:
+            chunk = f.read(1024)
+            return b"\x00" in chunk
+    except OSError:
+        return True
+
+
+# Important manifests and architecture files to prioritize during inspection
+PRIORITY_MANIFESTS: set[str] = {
+    "pyproject.toml",
+    "requirements.txt",
+    "Pipfile",
+    "setup.py",
+    "package.json",
+    "Cargo.toml",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "composer.json",
+    "Gemfile",
+    "Dockerfile",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "README.md",
+    "DIRECTORY.md",
+}
+
+
+def collect_safe_context(
+    repo_root: Path,
+    target_path: str = "",
+    *,
+    max_files: int = 250,
+    max_file_bytes: int = 256 * 1024,
+    max_total_bytes: int = 4 * 1024 * 1024,
+) -> dict[str, Any]:
+    """
+    Safely collect bounded repository context for inspection.
+
+    Respects .gitignore, IGNORED_DIRECTORIES, and SENSITIVE_PATTERNS.
+    Enforces per-file and total size limits. Binary files are skipped.
+    """
+    root = repo_root.resolve()
+    git_info = get_git_status(root)
+
+    # Resolve target directory if specified
+    target_dir = root
+    if target_path:
+        target_dir = resolve_within_repository(target_path, root)
+
+    all_rel_paths: list[str] = []
+
+    # 1. Collect candidate files respecting .gitignore if git is available
+    used_git_ls = False
+    if git_info.is_git and is_git_installed():
+        try:
+            res = subprocess.run(
+                ["git", "ls-files", "-co", "--exclude-standard"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                for line in res.stdout.splitlines():
+                    rel = line.strip()
+                    if not rel:
+                        continue
+                    full_p = root / rel
+                    # Check ignored directories in path
+                    if any(part in IGNORED_DIRECTORIES for part in full_p.parts):
+                        continue
+                    if full_p.is_file() and not is_sensitive_path(full_p):
+                        try:
+                            # Symlink boundary check: ensure resolved path is within repo root
+                            full_p.resolve().relative_to(root)
+                            all_rel_paths.append(rel)
+                        except (ValueError, OSError):
+                            continue
+                used_git_ls = True
+        except (subprocess.SubprocessError, OSError):
+            used_git_ls = False
+
+    if not used_git_ls:
+        try:
+            for entry in root.rglob("*"):
+                if any(ignored in entry.parts for ignored in IGNORED_DIRECTORIES):
+                    continue
+                if entry.is_file() and not is_sensitive_path(entry):
+                    try:
+                        # Symlink boundary check: ensure resolved target stays within root
+                        entry.resolve().relative_to(root)
+                        rel = str(entry.relative_to(root))
+                        all_rel_paths.append(rel)
+                    except (ValueError, OSError):
+                        continue
+        except OSError:
+            pass
+
+    # Sort paths for deterministic behavior
+    all_rel_paths = sorted(set(all_rel_paths))
+
+    manifests: dict[str, str] = {}
+    file_samples: list[dict[str, Any]] = []
+    total_sample_bytes = 0
+    total_workspace_bytes = 0
+    languages_detected: set[str] = set()
+
+    extension_map = {
+        ".py": "Python",
+        ".js": "JavaScript",
+        ".jsx": "React/JSX",
+        ".ts": "TypeScript",
+        ".tsx": "React/TSX",
+        ".go": "Go",
+        ".rs": "Rust",
+        ".java": "Java",
+        ".rb": "Ruby",
+        ".php": "PHP",
+        ".css": "CSS",
+        ".html": "HTML",
+        ".sh": "Shell",
+        ".yml": "YAML",
+        ".yaml": "YAML",
+        ".json": "JSON",
+        ".toml": "TOML",
+        ".sql": "SQL",
+    }
+
+    # Partition candidate files into priority tiers
+    priority_paths: list[str] = []
+    target_scoped_paths: list[str] = []
+    other_paths: list[str] = []
+
+    clean_target_rel = ""
+    if target_path:
+        try:
+            clean_target_rel = str(target_dir.relative_to(root))
+        except ValueError:
+            clean_target_rel = target_path
+
+    for rel in all_rel_paths:
+        name = Path(rel).name
+        ext = Path(rel).suffix.lower()
+        if ext in extension_map:
+            languages_detected.add(extension_map[ext])
+
+        full_p = root / rel
+        try:
+            total_workspace_bytes += full_p.stat().st_size
+        except OSError:
+            pass
+
+        if name in PRIORITY_MANIFESTS:
+            priority_paths.append(rel)
+        elif clean_target_rel and (rel == clean_target_rel or rel.startswith(f"{clean_target_rel}/")):
+            target_scoped_paths.append(rel)
+        else:
+            other_paths.append(rel)
+
+    # Order of inclusion: manifests first, then target-scoped files, then remaining
+    ordered_to_sample = priority_paths + target_scoped_paths + other_paths
+
+    for rel in ordered_to_sample:
+        if len(file_samples) >= max_files or total_sample_bytes >= max_total_bytes:
+            break
+
+        full_path = root / rel
+        if not full_path.exists() or is_binary_file(full_path):
+            continue
+
+        try:
+            # Symlink boundary defense: ensure target does not escape repository root
+            full_path.resolve().relative_to(root)
+        except (ValueError, OSError):
+            continue
+
+        try:
+            file_stat = full_path.stat()
+            file_size = file_stat.st_size
+        except OSError:
+            continue
+
+        try:
+            with open(full_path, encoding="utf-8", errors="replace") as f:
+                content = f.read(max_file_bytes + 1)
+        except OSError:
+            continue
+
+        is_truncated = len(content) > max_file_bytes
+        if is_truncated:
+            content = content[:max_file_bytes]
+
+        content_bytes = len(content.encode("utf-8"))
+        if total_sample_bytes + content_bytes > max_total_bytes and file_samples:
+            # Reached budget
+            break
+
+        ext = full_path.suffix.lower()
+        lang = extension_map.get(ext, "Text")
+
+        sample_entry = {
+            "path": rel,
+            "content": content,
+            "size": file_size,
+            "language": lang,
+            "is_truncated": is_truncated,
+        }
+        file_samples.append(sample_entry)
+        total_sample_bytes += content_bytes
+
+        # Record in manifests if it's a priority manifest
+        if full_path.name in PRIORITY_MANIFESTS:
+            manifests[rel] = content
+
+    return {
+        "target_path": clean_target_rel,
+        "git_branch": git_info.branch or "",
+        "commit_sha": git_info.commit_sha or "",
+        "is_dirty": git_info.is_dirty,
+        "total_files": len(all_rel_paths),
+        "total_bytes": total_workspace_bytes,
+        "file_inventory": all_rel_paths[:2000],  # Bounded inventory
+        "inventory_complete": len(all_rel_paths) <= 2000 and not bool(clean_target_rel),
+        "manifests": manifests,
+        "file_samples": file_samples,
+        "stats": {
+            "languages": sorted(languages_detected),
+            "samples_collected": len(file_samples),
+            "sample_bytes": total_sample_bytes,
+            "is_targeted": bool(clean_target_rel),
+        },
+    }
+
