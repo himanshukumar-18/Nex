@@ -24,6 +24,7 @@ Key Architectural Capabilities:
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import time
@@ -45,7 +46,7 @@ from app.core.config import settings as global_settings
 from app.core.exceptions import NexRuntimeError
 from langchain_core.embeddings import Embeddings
 from langchain_core.language_models import BaseChatModel
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 logger = logging.getLogger("agent_runtime.agents.llm_provider")
 
@@ -204,9 +205,11 @@ def _build_mock_model(model_name: str = "mock-model") -> BaseChatModel:
     from langchain_core.runnables import RunnableLambda
 
     class FakeChatModel(BaseChatModel):
-        """Deterministic fake chat model returning predictable output for tests."""
+        """Deterministic fake chat model returning predictable output and tool calls for tests."""
 
         model_name: str = "fake-mock"
+        bound_tools: list[str] = Field(default_factory=list)
+        scripted_tool_calls: list[dict[str, Any]] = Field(default_factory=list)
 
         @property
         def _llm_type(self) -> str:
@@ -219,6 +222,67 @@ def _build_mock_model(model_name: str = "mock-model") -> BaseChatModel:
             run_manager: Any = None,
             **kwargs: Any,
         ) -> ChatResult:
+            from langchain_core.messages import ToolMessage
+
+            # If a ToolMessage was already appended after tool execution, return final summary
+            if messages and isinstance(messages[-1], ToolMessage):
+                response = AIMessage(
+                    content="[mock response after tool execution — LLM_PROVIDER=mock]",
+                    response_metadata={"token_usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}},
+                )
+                return ChatResult(generations=[ChatGeneration(message=response)])
+
+            # Support deterministic scripted tool calls when bind_tools is active
+            if self.scripted_tool_calls:
+                calls = [
+                    {
+                        "name": tc["name"],
+                        "args": tc.get("args", {}),
+                        "id": tc.get("id", f"call_mock_{idx}"),
+                    }
+                    for idx, tc in enumerate(self.scripted_tool_calls, start=1)
+                ]
+                return ChatResult(
+                    generations=[
+                        ChatGeneration(
+                            message=AIMessage(
+                                content="",
+                                tool_calls=calls,
+                                response_metadata={"token_usage": {"prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16}},
+                            )
+                        )
+                    ]
+                )
+
+            if messages and self.bound_tools:
+                last_content = getattr(messages[-1], "content", "")
+                if isinstance(last_content, str) and "[MOCK_TOOL_CALL:" in last_content:
+                    try:
+                        marker_start = last_content.index("[MOCK_TOOL_CALL:") + len("[MOCK_TOOL_CALL:")
+                        marker_end = last_content.index("]", marker_start)
+                        parsed_tc = json.loads(last_content[marker_start:marker_end])
+                        tc_name = str(parsed_tc.get("name", ""))
+                        if tc_name in self.bound_tools:
+                            return ChatResult(
+                                generations=[
+                                    ChatGeneration(
+                                        message=AIMessage(
+                                            content="",
+                                            tool_calls=[
+                                                {
+                                                    "name": tc_name,
+                                                    "args": parsed_tc.get("args") or {},
+                                                    "id": str(parsed_tc.get("id") or "call_mock_1"),
+                                                }
+                                            ],
+                                            response_metadata={"token_usage": {"prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16}},
+                                        )
+                                    )
+                                ]
+                            )
+                    except Exception:
+                        pass
+
             response = AIMessage(
                 content="[mock response — LLM_PROVIDER=mock]",
                 response_metadata={"token_usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}},
@@ -233,6 +297,17 @@ def _build_mock_model(model_name: str = "mock-model") -> BaseChatModel:
             **kwargs: Any,
         ) -> ChatResult:
             return self._generate(messages, stop, run_manager, **kwargs)
+
+        def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+            """Bind tool schemas deterministically for LangGraph agent tests."""
+            names: list[str] = []
+            for t in tools:
+                t_name = getattr(t, "name", None)
+                if not t_name and isinstance(t, dict):
+                    t_name = t.get("name") or (t.get("function") or {}).get("name")
+                if t_name:
+                    names.append(str(t_name))
+            return self.model_copy(update={"bound_tools": names})
 
         def with_structured_output(self, schema: Any, **kwargs: Any) -> Any:
             """Deterministic structured output mock support."""
@@ -495,6 +570,23 @@ class LLMProvider:
             except Exception:
                 # Fall back to default method if json_schema is unsupported by the model version
                 return base_model.with_structured_output(schema)
+        return base_model
+
+    def bind_tools(
+        self,
+        tools: list[Any],
+        *,
+        task: str | None = None,
+        command: str | None = None,
+        model_name: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Bind authorized LangChain/MCP tools to the configured chat model."""
+        base_model = self.get_model(model_name=model_name, task=task, command=command)
+        if not tools:
+            return base_model
+        if hasattr(base_model, "bind_tools"):
+            return base_model.bind_tools(tools, **kwargs)
         return base_model
 
     def get_fallback_model(self) -> BaseChatModel | None:

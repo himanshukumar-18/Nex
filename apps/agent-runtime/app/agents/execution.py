@@ -91,6 +91,10 @@ class LangGraphWorkflow(BaseWorkflow):
 
     def _make_initial_state(self, ctx: WorkflowContext) -> AgentState:
         """Map WorkflowContext fields into the initial AgentState for graph entry."""
+        raw_cfg = dict(ctx.config) if isinstance(ctx.config, dict) else {}
+        resolved_user_id = ctx.user_id or (
+            str(raw_cfg.pop("_nex_user_id")) if raw_cfg.get("_nex_user_id") else None
+        )
         return make_initial_state(
             run_id=ctx.run_id,
             command=ctx.command,
@@ -99,10 +103,11 @@ class LangGraphWorkflow(BaseWorkflow):
             repository_id=ctx.repository_id,
             commit_sha=ctx.commit_sha,
             correlation_id=ctx.correlation_id,
+            user_id=resolved_user_id,
             metadata={
                 "correlation_id": ctx.correlation_id,
                 "attempt_id": ctx.attempt_id,
-                "config": ctx.config,
+                "config": raw_cfg,
             },
         )
 
@@ -182,12 +187,28 @@ class LangGraphWorkflow(BaseWorkflow):
             )
 
         try:
-            # Run graph asynchronously.
-            # We use ainvoke (returns final state) rather than astream_events
-            # to keep Phase 3 simple. Phase 4 can switch to astream_events
-            # for token-level streaming.
+            graph_input: Any = initial_state
+            if ctx.resume and hasattr(self.graph, "aget_state"):
+                try:
+                    snap = await self.graph.aget_state(graph_config)  # type: ignore[arg-type]
+                    snap_values = getattr(snap, "values", None)
+                    snap_next = getattr(snap, "next", ())
+                    if snap_next:
+                        graph_input = None
+                    elif isinstance(snap_values, dict) and snap_values:
+                        graph_input = {
+                            **snap_values,
+                            "pending_approval": None,
+                        }
+                except Exception as exc:
+                    logger.debug(
+                        "Checkpoint lookup during resume for run '%s' fell back cleanly: %s",
+                        run_id,
+                        exc,
+                    )
+
             final_raw: Any = await self.graph.ainvoke(
-                input=initial_state,
+                input=graph_input,
                 config=graph_config,  # type: ignore[arg-type]
             )
             final_state: AgentState | None = (

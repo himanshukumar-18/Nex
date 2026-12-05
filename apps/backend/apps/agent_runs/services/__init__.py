@@ -33,7 +33,6 @@ from typing import Any
 
 from django.db import transaction
 from django.utils import timezone as django_timezone
-from rest_framework.exceptions import ValidationError
 
 from apps.audit_logs.models import SecurityAuditEvent
 
@@ -387,6 +386,9 @@ class AgentRunLifecycleService:
         if effective_timeout is None and isinstance(locked_run.config, dict):
             effective_timeout = locked_run.config.get("timeout_seconds")
 
+        effective_config = dict(locked_run.config) if isinstance(locked_run.config, dict) else {}
+        effective_config["_nex_user_id"] = str(locked_run.user_id)
+
         dispatch_res = runtime_client.dispatch_execution(
             run_id=str(locked_run.id),
             command=locked_run.command,
@@ -394,7 +396,7 @@ class AgentRunLifecycleService:
             target_path=locked_run.target_path,
             repository_id=repo_id,
             commit_sha=locked_run.commit_sha,
-            config=locked_run.config or {},
+            config=effective_config,
             timeout_seconds=effective_timeout,
             correlation_id=cid,
         )
@@ -523,89 +525,6 @@ class AgentRunLifecycleService:
                 "correlation_id": correlation_id,
             },
         )
-
-        return locked_run
-
-    @classmethod
-    def resolve_approval(
-        cls,
-        *,
-        run: Any,
-        actor: Any,
-        approved: bool,
-        reason: str = "",
-        correlation_id: str = "",
-        request: Any = None,
-    ) -> Any:
-        """
-        Resolve a pending human approval decision for a run in WAITING_APPROVAL status.
-
-        If approved=True:
-            Transitions run status from WAITING_APPROVAL -> RUNNING.
-            Emits 'run.approval.granted' event.
-            Notifies FastAPI runtime to resume LangGraph execution from checkpoint.
-        If approved=False:
-            Transitions run status from WAITING_APPROVAL -> CANCELLED.
-            Emits 'run.approval.rejected' event.
-            Notifies FastAPI runtime that execution is terminated.
-        """
-        from apps.agent_runs.models import AgentRun
-        from apps.api.runtime_client import runtime_client
-
-        cid = cls._resolve_correlation_id(correlation_id, request)
-
-        with transaction.atomic():
-            locked_run = AgentRun.objects.select_for_update().get(pk=run.pk)
-            if locked_run.status != AgentRun.Status.WAITING_APPROVAL:
-                raise AgentRunLifecycleError(
-                    f"Run {locked_run.id} is not awaiting approval (current status: '{locked_run.status}')."
-                )
-
-            now = django_timezone.now()
-            if approved:
-                locked_run.status = AgentRun.Status.RUNNING
-                locked_run.save(update_fields=["status", "updated_at"])
-                cls._record_run_event(
-                    run=locked_run,
-                    event_type="run.approval.granted",
-                    actor=actor,
-                    metadata={"actor_id": str(actor.id), "reason": reason},
-                    correlation_id=cid,
-                )
-            else:
-                locked_run.status = AgentRun.Status.CANCELLED
-                locked_run.completed_at = now
-                locked_run.cancelled_at = now
-                locked_run.error = {
-                    "code": "approval_rejected",
-                    "message": f"Operation rejected: {reason}" if reason else "Operation was rejected by reviewer.",
-                    "rejected_by": str(actor.id),
-                }
-                locked_run.save(update_fields=["status", "cancelled_at", "completed_at", "error", "updated_at"])
-                cls._record_run_event(
-                    run=locked_run,
-                    event_type="run.approval.rejected",
-                    actor=actor,
-                    metadata={"actor_id": str(actor.id), "reason": reason},
-                    correlation_id=cid,
-                )
-
-        # Notify runtime outside atomic block
-        try:
-            runtime_client.resume_execution(
-                run_id=str(locked_run.id),
-                approved=approved,
-                reason=reason,
-                actor_id=str(actor.id),
-                command=locked_run.command,
-                correlation_id=cid,
-            )
-        except Exception as exc:
-            logger.warning(
-                "Notice: Runtime resume call failed/skipped for run %s: %s",
-                locked_run.id,
-                exc,
-            )
 
         return locked_run
 

@@ -33,22 +33,23 @@ class CorrelationIdFilter(logging.Filter):
 
 
 # Sensitive token scrubbing patterns
-_SENSITIVE_PATTERNS = [
-    re.compile(r"(password[:=]\s*)[^\s,;&'\"]+", re.IGNORECASE),
-    re.compile(r"(secret[:=]\s*)[^\s,;&'\"]+", re.IGNORECASE),
-    re.compile(r"(token[:=]\s*)[^\s,;&'\"]+", re.IGNORECASE),
-    re.compile(r"(authorization[:=]\s*(?:bearer\s+)?)[^\s,;&'\"]+", re.IGNORECASE),
-    re.compile(r"(redis://[^:]+:)[^@]+(@)", re.IGNORECASE),
+_SENSITIVE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"((?:password|secret|token|api_key|encryption_key)\s*[:=]\s*(?:bearer\s+)?)[^\s,;&'\"]+", re.IGNORECASE), r"\1***"),
+    (re.compile(r"(authorization[:=]\s*(?:bearer\s+)?)[^\s,;&'\"]+", re.IGNORECASE), r"\1***"),
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}", re.IGNORECASE), r"\1***"),
+    (re.compile(r"((?:postgres(?:ql)?|rediss?)://[^:\s/@]+:)[^@\s]+(@)", re.IGNORECASE), r"\1***\2"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9_]{12,}\b"), "***"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}\b"), "***"),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}\b"), "***"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"), "***"),
+    (re.compile(r"\bgAAAAAB[A-Za-z0-9_\-=]{20,}\b"), "***"),
 ]
 
 
 def scrub_sensitive_data(message: str) -> str:
     """Mask credential patterns in log messages."""
-    for pattern in _SENSITIVE_PATTERNS:
-        if "redis://" in pattern.pattern:
-            message = pattern.sub(r"\1***\2", message)
-        else:
-            message = pattern.sub(r"\1***", message)
+    for pattern, replacement in _SENSITIVE_PATTERNS:
+        message = pattern.sub(replacement, message)
     return message
 
 
@@ -73,7 +74,7 @@ class JSONLogFormatter(logging.Formatter):
         }
 
         if record.exc_info:
-            log_entry["exception"] = self.formatException(record.exc_info)
+            log_entry["exception"] = scrub_sensitive_data(self.formatException(record.exc_info))
 
         return json.dumps(log_entry, default=str)
 

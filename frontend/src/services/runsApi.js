@@ -98,6 +98,20 @@ export async function cancelRun(id) {
 }
 
 /**
+ * Submit a human approval or rejection decision for a paused agent run.
+ *
+ * @param {string} id - Agent Run UUID
+ * @param {Object} payload
+ * @param {boolean} payload.approved
+ * @param {string} [payload.reason]
+ * @returns {Promise<Object>}
+ */
+export async function approveRun(id, { approved, reason = '' }) {
+  const response = await api.post(`/agent-runs/${id}/approve/`, { approved, reason });
+  return response.data;
+}
+
+/**
  * Dispatch a queued agent run to the execution runtime.
  *
  * @param {string} id - Agent Run UUID
@@ -172,6 +186,7 @@ export async function connectRunEventStream(id, { onEvent, onError, onClose, aft
     'run.completed',
     'run.failed',
     'run.cancelled',
+    'run.waiting_approval',
     'workflow.started',
     'workflow.completed',
     'workflow.stage.started',
@@ -183,6 +198,13 @@ export async function connectRunEventStream(id, { onEvent, onError, onClose, aft
     'llm.request.started',
     'llm.request.completed',
     'llm.usage',
+    'tool.started',
+    'tool.completed',
+    'tool.failed',
+    'mcp.discovery.completed',
+    'mcp.policy.denied',
+    'mcp.approval.requested',
+    'mcp.approval.resolved',
     'execution.progress',
     'execution.warning',
     'execution.log',
@@ -239,6 +261,7 @@ export const runsApi = {
   getRunMetrics,
   createRun,
   cancelRun,
+  approveRun,
   dispatchRun,
   getRunEvents,
   getRunTelemetry,

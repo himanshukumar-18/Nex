@@ -1,6 +1,12 @@
 # NEX — Repository Directory
 
-> **Status: Step 15 RAG & pgvector Hybrid Retrieval Completed & Fully Verified** — NEX combines production-grade Repository Intelligence (Step 14) with real PostgreSQL pgvector + Full-Text Search Hybrid Retrieval (`RRF k=60`), hardened OpenAI embedding generation, chunk embedding reuse & backfill, internal service isolation, and LangGraph evidence-grounded RAG execution. Follows the platform philosophy: **Understand → Plan → Build → Verify → Ship**.
+> **Status: Step 16 MCP Tool System Hardened & Closed for Read-Only Multi-User Workflows** — NEX implements a Model Context Protocol (MCP) Host & Client platform across Django governance, FastAPI execution, LangGraph `MCPToolExecutionNode`, CLI `nex mcp`, and React `/mcp`, built on top of NEX's Repository Intelligence & pgvector Hybrid RAG foundation. Follows the platform philosophy: **Understand → Plan → Build → Verify → Ship**.
+> - **MCP Tool System (Step 16 — see [docs/MCP_TOOL_SYSTEM.md](docs/MCP_TOOL_SYSTEM.md))**:
+>   - **Official Protocol & Transports**: Uses `mcp==1.30.0` + `jsonschema==4.23.0` (`NexMCPClient`, `MCPConnectionManager`) supporting Streamable HTTP, admin-restricted STDIO (`mcp_allow_stdio=false` default), and in-memory `internal_adapter` streams with dedicated single-task `AsyncExitStack` lifecycle cleanup.
+>   - **Dynamic Tool Registry & Prompt-Injection Defense**: `MCPToolRegistry` namespaces tools (`mcp.<slug>.<tool>`), validates JSON Schemas, wraps external descriptions/outputs inside `<untrusted_mcp_content>` tags with secret redaction, and invalidates pending/approved approvals upon `schema_fingerprint` mutations.
+>   - **Centralized Security, Credentials & Approvals**: Django `apps.mcp` + FastAPI `MCPPolicyEngine` enforce non-plaintext credential references (`secret_file`, short-lived auto-refreshing `github_app`, Fernet `encrypted_token`, plus admin-only allowlisted `MCP_ALLOWED_ENV_VARS=[]` with platform-secret blocklists), SSRF/IP blocking, per-`(user, repository, run)` isolation, UUID-scoped read-only workspaces (`/workspaces:ro`), call budgets, infinite-loop guards, and single-use hash-bound `MCPApprovalRequest` workflows with atomic `SELECT FOR UPDATE` transitions.
+>   - **LangGraph Bridge & Initial Integrations**: `apps/agent-runtime/app/tools/mcp_bridge.py` + `FakeChatModel.bind_tools` + checkpoint approval resume (`WorkflowContext.resume`); built-in NEX adapters (`github`, bounded `filesystem`, read-only `database`, proxy-only `docker`, domain-allowlisted `browser`).
+>   - **Public REST API, CLI & UI**: Django `/api/v1/mcp/*`, CLI `nex mcp`, and React `McpPage.jsx`, `ApprovalsPage.jsx`, & `RunDetailPage.jsx`.
 > - **Repository Intelligence & Hybrid RAG Retrieval (Step 14 & Step 15)**:
 >   - **pgvector & PostgreSQL FTS Schema**: Persistent `RepositoryIndex`, `IndexedFile`, `CodeSymbol`, `CodeDependency`, and `CodeChunk` (`VectorField(dimensions=1536)` with `HnswIndex vector_cosine_ops`, `embedding_model`, `embedding_dimensions`, and `GinIndex` on `SearchVector("content", config="english")`).
 >   - **Hybrid Retrieval & Reciprocal Rank Fusion**: `semantic_search_repository_chunks` (`pgvector.django.CosineDistance`) + `lexical_search_repository_intelligence` (PostgreSQL `SearchVector`/`SearchQuery`/`SearchRank` + exact identifier/symbol/path boost) fused by `hybrid_search_repository_intelligence` (`RRF k=60`) with span deduplication, optional dependency enrichment, bounded context budgets, and explicit degradation reporting (`degraded`, `method_status`) — never silent fallback when `mode="semantic"` fails.
@@ -66,9 +72,9 @@ nex - ai software engineer/
 │   │   │   ├── wsgi.py                  # WSGI entry-point for Gunicorn
 │   │   │   └── settings/
 │   │   │       ├── __init__.py          # Settings package marker
-│   │   │       ├── base.py              # Shared settings + DB pooling & timeout options
+│   │   │       ├── base.py              # Shared settings, DB pooling, secret log redaction & MCP JSON/CSV list parser
 │   │   │       ├── development.py       # Development overrides (DEBUG=True)
-│   │   │       └── production.py        # Production overrides + strict startup validation
+│   │   │       └── production.py        # Production overrides + strict startup & Fernet key validation
 │   │   ├── requirements/
 │   │   │   ├── base.txt                 # Pinned shared Python dependencies
 │   │   │   ├── development.txt          # Dev-only dependencies (pytest-django, httpx)
@@ -151,7 +157,28 @@ nex - ai software engineer/
 │   │       │       ├── 0001_initial.py  # SecurityAuditEvent initial migration
 │   │       │       ├── 0002_alter_securityauditevent_event_type.py # Added GITHUB_REPOSITORIES_SYNCED
 │   │       │       ├── 0003_alter_securityauditevent_event_type.py # Added GITHUB_PULL_REQUEST_CREATED & SYNCED
-│   │       │       └── 0004_alter_securityauditevent_add_agent_run_events.py # Added AGENT_RUN_CREATED & AGENT_RUN_CANCELLED
+│   │       │       ├── 0004_alter_securityauditevent_add_agent_run_events.py # Added AGENT_RUN_CREATED & AGENT_RUN_CANCELLED
+│   │       │       └── 0005_alter_securityauditevent_event_type.py # Step 16 MCP SecurityAuditEvent choices
+│   │       ├── mcp/                     # Model Context Protocol (MCP) Governance, Credentials & Approvals (Step 16)
+│   │       │   ├── __init__.py
+│   │       │   ├── apps.py              # AppConfig (apps.mcp)
+│   │       │   ├── models.py            # MCPServer, MCPServerCredentialReference, MCPTool, MCPPermission, MCPApprovalRequest, MCPExecutionRecord
+│   │       │   ├── serializers.py       # Public serializers (strictly omits raw secrets)
+│   │       │   ├── urls.py              # /api/v1/mcp/ public endpoints
+│   │       │   ├── views.py             # MCP CRUD, connect/disconnect/refresh/test/health, tool/permission/approval/execution views
+│   │       │   ├── internal_urls.py     # /api/v1/internal/mcp/ routing (authorize, runtime-config, sync-tools, executions)
+│   │       │   ├── internal_views.py    # Internal service-authenticated policy & audit endpoints
+│   │       │   ├── services/
+│   │       │   │   ├── approvals.py     # Atomic MCPApprovalService (ownership, expiration, AgentRun resumption)
+│   │       │   │   ├── credentials.py   # Credential isolation (env, secret_file, github_app, Fernet)
+│   │       │   │   ├── policy.py        # MCPPolicyService (RBAC, repo/run isolation, schema/args hashes)
+│   │       │   │   └── registry.py      # MCPRegistryService (SSRF/STDIO validation, schema-mutation invalidation)
+│   │       │   ├── migrations/
+│   │       │   │   └── 0001_initial.py  # Initial MCP governance schema migration
+│   │       │   └── tests/               # MCP security, RBAC, isolation, approval, config hardening, internal & public API tests
+│   │       │       ├── test_config_hardening.py
+│   │       │       ├── test_policy_and_approvals.py
+│   │       │       └── test_public_api.py
 │   │       ├── projects/                # Project management (empty placeholder)
 │   │       └── repositories/            # Git, GitHub App & Repository Intelligence / Hybrid RAG (Step 11, 14 & 15)
 │   │           ├── __init__.py
@@ -204,7 +231,22 @@ nex - ai software engineer/
 │       │   │       ├── router.py        # Versioned router prefix /api/v1 & includes internal_router
 │       │   │       ├── internal_router.py # Internal execution endpoints (/execute/, /status/, /cancel/, /resume/)
 │       │   │       ├── internal_repo_router.py # Internal repo indexing, impact analysis & /embed-query/ endpoints
-│       │   │       └── schemas.py       # Strict Pydantic communication contracts (execution, indexing, embed-query)
+│       │   │       ├── internal_mcp_router.py # Internal MCP control plane (/servers/connect, disconnect, refresh, test, health, status)
+│       │       │       └── schemas.py       # Strict Pydantic communication contracts (execution, indexing, embed-query)
+│       │   ├── mcp/                     # Model Context Protocol (MCP) Client, Manager, Registry, Policy & Adapters (Step 16)
+│       │   │   ├── __init__.py
+│       │   │   ├── client.py            # NexMCPClient (official mcp SDK, Streamable HTTP, STDIO, memory streams)
+│       │   │   ├── contracts.py         # Pydantic v2 MCP transport, capability, policy, and result contracts
+│       │   │   ├── exceptions.py        # Normalized domain MCPError hierarchy
+│       │   │   ├── manager.py           # MCPConnectionManager (bounded lifecycle, health probes, shutdown)
+│       │   │   ├── policy.py            # MCPPolicyEngine (schema validation, budgets, loop guard, Django auth, events)
+│       │   │   ├── registry.py          # MCPToolRegistry (namespacing, fingerprint tamper checks, untrusted formatting)
+│       │   │   ├── security.py          # SSRF defense, STDIO sandbox isolation, secret redaction, schema validators
+│       │   │   ├── servers/             # Built-in NEX MCP adapters (github, filesystem, database, docker, browser)
+│       │   │   └── workspace.py         # UUID-scoped read-only repository workspace resolver (/workspaces)
+│       │   ├── tools/
+│       │   │   ├── __init__.py
+│       │   │   └── mcp_bridge.py        # LangChain StructuredTool converter, MCPToolExecutionNode & approval pause/resume routing
 │       │   ├── workflows/               # Provider-independent workflow execution interface
 │       │   │   ├── __init__.py          # Workflow package exports
 │   │       │   ├── base.py              # BaseWorkflow ABC & WorkflowResult contract
@@ -280,6 +322,7 @@ nex - ai software engineer/
 │   │   │   ├── git.py                   # nex git (status, branches, log, diff, remotes, inspect, branch create/switch, stage, unstage, staged, commit, push)
 │   │   │   ├── init.py                  # nex init (.nex/config.toml scaffolding)
 │   │   │   ├── inspect.py               # nex inspect (AI codebase intelligence, --path, --dry-run, --json, --summary)
+│   │   │   ├── mcp.py                   # nex mcp (list, add, remove, inspect, connect, disconnect, refresh, test, tools)
 │   │   │   ├── pr.py                    # nex pr (CRITICAL-risk approval, PR comparison preview, publish, list, view)
 │   │   │   ├── repo.py                  # nex repo (index, status, search --mode, symbols, deps --internal-only, impact)
 │   │   │   ├── repos.py                 # nex repos (list, sync, show synchronized repositories)
@@ -320,6 +363,7 @@ nex - ai software engineer/
 │       ├── test_git_operations.py       # Safe Git operations (branch, stage, commit, push, plan) tests
 │       ├── test_inspect_command.py      # nex inspect e2e, dry-run, json, scoped path, error tests
 │       ├── test_live_monitoring.py      # nex runs events [-f] SSE stream and live stepper tests
+│       ├── test_mcp.py                  # Step 16 nex mcp CLI subcommands & JSON mode tests
 │       ├── test_output.py               # Cyber Brutalist terminal output tests
 │       ├── test_pr.py                   # Pull Request integration test suite
 │       ├── test_repo_commands.py        # nex repo index, status, search (--mode/--symbol-type/degraded), impact tests
@@ -396,8 +440,9 @@ nex - ai software engineer/
 │   │   │   ├── DashboardPage.jsx        # Live system control dashboard (telemetry, repositories, Git activity, shortcuts)
 │   │   │   ├── ProjectsPage.jsx         # Projects & Repositories dashboard (metrics, filters, sync, tabs, PR preview & creation)
 │   │   │   ├── RunsPage.jsx             # Production Agent Runs dashboard featuring aggregate metrics banner, URL filter sync, search input, target scope column, and cursor pagination
-│   │   │   ├── RunDetailPage.jsx        # Dedicated 4-tab agent run detail & live monitoring page (/runs/:runId) featuring Execution Timeline, Inspection Report, Telemetry, and Failure Diagnostics
-│   │   │   ├── ApprovalsPage.jsx        # Human-in-the-loop approvals (pending ops, 4-tier policy matrix, audit trail)
+│   │   │   ├── RunDetailPage.jsx        # Dedicated 5-tab agent run detail & live monitoring page (/runs/:runId) featuring Execution Timeline, Inspection Report, Telemetry, MCP Tools, and Failure Diagnostics + Approval Banner
+│   │   │   ├── McpPage.jsx              # Step 16 MCP Governance Console (/mcp: servers, tools, permissions, approvals, audit executions)
+│   │   │   ├── ApprovalsPage.jsx        # Human-in-the-loop approvals (MCP tool approvals, Git ops, 4-tier policy matrix, audit trail)
 │   │   │   ├── HistoryPage.jsx          # Immutable audit log (searchable, filterable, paginated Git operations)
 │   │   │   ├── SettingsPage.jsx         # Identity credentials, password reset, GitHub App, CLI sessions, API architecture
 │   │   │   └── NotFoundPage.jsx         # 404 terminal-style error page
@@ -407,13 +452,14 @@ nex - ai software engineer/
 │   │   │   ├── authApi.js               # Dedicated authentication and CLI API endpoints
 │   │   │   ├── githubApi.js             # Dedicated GitHub App authorization & disconnect API
 │   │   │   ├── repositoryApi.js         # Repository listing, detail, sync, Git operations, and PR API
-│   │   │   ├── runsApi.js               # Agent execution runs, events, telemetry, metrics, stream tickets & SSE API
+│   │   │   ├── runsApi.js               # Agent execution runs, events, telemetry, metrics, approveRun, stream tickets & SSE API
+│   │   │   ├── mcpApi.js                # Step 16 MCP governance, tools, permissions, approvals & executions API
 │   │   │   ├── systemApi.js             # Liveness and readiness system health probes
 │   │   │   ├── firebase.js              # Firebase SDK singleton and auth helper methods
 │   │   │   └── errorHandler.js          # Django error envelope normalization (DRF + status)
 │   │   └── styles/
 │   │       └── index.css                # CSS variables, modern <dialog> & brutal scrollbars
-│   └── tests/                           # Vitest component & unit tests (161 tests across 27 test suites)
+│   └── tests/                           # Vitest component & unit tests (167 tests across 30 test suites)
 │       ├── vitest.setup.js              # JSDOM polyfills & setup
 │       ├── test-utils.jsx               # Custom render with Redux and MemoryRouter
 │       ├── AccountLinkingModal.test.jsx # Account linking & credential merge flow tests
@@ -464,7 +510,8 @@ nex - ai software engineer/
 │       └── redis.conf.template          # Redis config template (password via file, not CLI args)
 │
 ├── scripts/                             # Development and automation scripts (empty)
-└── tests/                               # Cross-service integration tests (empty)
+├── tests/                               # Cross-service integration tests (empty)
+└── workspaces/                          # Read-only repository workspace checkouts (<repo_uuid>/, gitignored contents + .gitkeep)
 ```
 
 ---
@@ -493,11 +540,11 @@ nex - ai software engineer/
 | **Frontend State** | Redux Toolkit | 2.6.0 | **Operational & Verified** |
 | **Frontend Routing** | React Router DOM | 6.29.0 | **Operational & Verified** |
 | **Frontend HTTP Client**| Axios | 1.8.1 | **Operational & Verified** |
-| **Frontend Test Runner**| Vitest + RTL | 3.0.6 / 16.2.0 | **161/161 Tests Passed (27 files)** |
+| **Frontend Test Runner**| Vitest + RTL | 3.0.6 / 16.2.0 | **167/167 Tests Passed (30 files)** |
 | **Python Base Image** | python:3.12.11-slim-bookworm | 3.12.11 | Pinned in both Dockerfiles |
 | **Linter/Formatter** | Ruff | ≥ 0.11, < 1.0 | Configured in pyproject.toml |
 | **Type Checker** | mypy | ≥ 1.15, < 2.0 | Configured in pyproject.toml |
-| **Test Runner** | pytest / Django test runner | ≥ 8.3 / Django 5.2 | **872 Tests Passed Across Stack** |
+| **Test Runner** | pytest / Django test runner | ≥ 8.3 / Django 5.2 | **956 Tests Passed, 2 Skipped Across Stack** |
 
 ---
 
@@ -1047,22 +1094,22 @@ All checks directly verified against running containers and test suites:
 | 57| Sensitive File & Secret Audit | `nex security` | `nex security` | **PASSED** | Identifies `.env*`, keys, and loose permissions |
 | 58| Safe Config Mutation & Masking| `nex config show/get/set` | `nex config get/set` | **PASSED** | Redacts sensitive secrets; enforces 0o600 permissions |
 | 59| CLI Code Quality & Typing     | `ruff`, `mypy` | `ruff check/format`, `mypy cli/` | **PASSED** | 0 lint errors, 37 formatted files, 0 typing issues |
-| 60| Django Backend Test Suite     | `apps/backend/` (345 tests) | `python manage.py test` | **PASSED** | **345/345 tests passed** (pgvector CosineDistance, FTS GIN, RRF, reuse, auth, 8.90s) |
-| 61| Agent Runtime Pytest Suite    | `apps/agent-runtime/` (178 tests) | `pytest` | **PASSED** | **176 passed, 2 skipped** (external opt-in OpenAI live skipped, 2.54s) |
-| 62| React Frontend Test Suite     | `frontend/tests/` (161 tests)| `npm --prefix frontend test` | **PASSED** | **161/161 tests passed** (27 test files) |
-| 63| Python CLI Test Suite         | `cli/tests/` (190 tests)     | `pytest cli/tests/` | **PASSED** | **190/190 tests passed** (19 test files) |
-| 64| Combined Platform Test Suite  | All layers (874 defined)     | Full verification suite | **PASSED** | **872 verified tests passing, 2 skipped** (0 failures, 100% green) |
-| 65| CLI Type Safety (MyPy)        | `cli/` (56 source files)     | `mypy cli/`             | **PASSED** | 0 typing issues in 56 source files |
-| 66| Runtime Type Safety (MyPy)    | `apps/agent-runtime/app/`    | `mypy --explicit-package-bases` | **PASSED** | 0 typing issues in 46 source files |
-| 67| Linter & Code Style (Ruff)    | Step 15 modified Python files| `ruff check`            | **PASSED** | All checks passed, 0 errors across modified files |
-| 68| React Production Build        | `frontend/` (Vite SPA)       | `npm run build`         | **PASSED** | Clean production bundle generated in 1.86s |
-| 69| Hybrid RAG & Security Checks  | PostgreSQL, Nginx, Runtime   | Live integration checks | **PASSED** | HNSW + GIN indexes active, Nginx HTTP 403 on `/api/v1/internal/`, `/embed-query/` auth 401/422 & live RRF query verified |
+| 60| Django Backend Test Suite     | `apps/backend/` (374 tests) | `python manage.py test` | **PASSED** | **374/374 tests passed** (incl. 29 `apps.mcp` host-env/GitHub/config/RBAC/API tests) |
+| 61| Agent Runtime Pytest Suite    | `apps/agent-runtime/` (226 tests) | `pytest`        | **PASSED** | **224 passed, 2 skipped** (external opt-in OpenAI live skipped; incl. workspace isolation & token refresh tests) |
+| 62| React Frontend Test Suite     | `frontend/tests/` (167 tests)| `npm --prefix frontend test` | **PASSED** | **167/167 tests passed** (30 test files, pure JS/JSX) |
+| 63| Python CLI Test Suite         | `cli/tests/` (191 tests)     | `pytest cli/tests/` | **PASSED** | **191/191 tests passed** (20 test files) |
+| 64| Combined Platform Test Suite  | All layers (958 defined)     | Full verification suite | **PASSED** | **956 verified tests passing, 2 skipped** (0 failures, 100% green) |
+| 65| CLI & Runtime Type Safety     | `cli/nex/` & modified runtime files | `mypy --ignore-missing-imports` | **PASSED (Scoped)** | `cli/nex/` (37 files) + modified `app/mcp/` files (excluding pre-existing `client.py` `mcp` pkg stubs): **0 errors** across 45 checked files |
+| 66| Linter & Code Style (Ruff)    | Modified Step 16, `cli/`, `apps.mcp` | `ruff check` | **PASSED (Scoped)** | Clean (`0 errors`) across `apps/backend/apps/mcp/`, modified `apps.repositories`, `cli/`, and all modified runtime MCP files |
+| 67| React Production Build        | `frontend/` (Vite SPA)       | `npm run build`         | **PASSED** | Clean production bundle generated via `vite build` |
+| 68| Live MCP & Security Checks    | Postgres, Nginx, Backend, Runtime | Live integration probes | **PASSED** | Nginx HTTP 403 on `/api/v1/internal/mcp/*`, unauth `/api/v1/mcp/servers/` HTTP 401, live Django <-> FastAPI bridge `/api/v1/internal/mcp/status/` HTTP 200 |
+| 69| Step 16 Final Security & Workspace | `docker-compose*.yml`, containers | `docker compose config` & container checks | **PASSED** | `MCP_ALLOWED_ENV_VARS=[]`, Fernet startup gate, `/run/secrets/mcp:ro` isolation, `/workspaces:ro` mount verified (`Errno 30` write block, zero runtime secret mounts), GitHub token refresh & repo isolation verified |
 
 ---
 
 ## 14. Phase Completion & Remaining Production Checklist
 
-With **Step 15 (RAG & pgvector Hybrid Retrieval)** completed, all core phases and intelligence layers of the NEX Platform are implemented and fully verified:
+With **Step 16 (MCP Tool System)** implemented and audited (see [docs/MCP_TOOL_SYSTEM.md](docs/MCP_TOOL_SYSTEM.md) for adapter readiness and remaining pre-production hardening items):
 - **Phase 1**: Django AgentRun Management & Lifecycle Persistence
 - **Phase 2**: FastAPI Execution Coordinator & Distributed Claims
 - **Phase 3**: LangGraph Workflow Engine & Checkpointing
@@ -1074,11 +1121,12 @@ With **Step 15 (RAG & pgvector Hybrid Retrieval)** completed, all core phases an
 - **Step 13**: Production-Grade LangGraph Foundation (Centralized OpenAI, State Safety, Human Approval Gate)
 - **Step 14**: Repository Intelligence (pgvector, AST Parsers, Dependency Cycles, Blast Radius, CLI `nex repo`, React Intelligence Tab)
 - **Step 15**: RAG & pgvector Hybrid Retrieval (pgvector CosineDistance, PostgreSQL FTS GinIndex, Reciprocal Rank Fusion RRF k=60, Hardened Embeddings & Chunk Reuse/Backfill, LangGraph `retriever.py`, Internal Auth & Run Isolation)
+- **Step 16**: MCP Tool System (Official `mcp==1.30.0` SDK Host/Client, Streamable HTTP + Admin STDIO + Internal Adapters, Dynamic Registry & Fingerprint Invalidations, Non-Plaintext Credentials, SSRF/RBAC Policy Engine, Single-Use Human Approvals, LangGraph `MCPToolExecutionNode`, CLI `nex mcp`, React `/mcp` Console)
 
 ### Production Deployment Checklist
 
 1. **TLS Termination:** Place a TLS-terminating reverse proxy (Cloudflare, AWS ALB, GCP HTTPS LB) in front of Nginx to terminate SSL/TLS before traffic reaches Nginx on port 80.
-2. **Secrets Provisioning:** Generate cryptographically secure values for `DJANGO_SECRET_KEY`, `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, and `INTERNAL_SERVICE_SECRET`. Never commit `.env` to version control.
+2. **Secrets Provisioning:** Generate cryptographically secure values for `DJANGO_SECRET_KEY`, `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `INTERNAL_SERVICE_SECRET`, `RATE_LIMIT_HMAC_SECRET`, and a canonical 32-byte Fernet key for `MCP_CREDENTIALS_ENCRYPTION_KEY`. Keep host `./secrets/mcp/` isolated from `./secrets/firebase-service-account.json` and `./secrets/github-app-private-key.pem` (mounted at `/run/secrets/mcp:ro` on `backend` only), and never commit `.env` to version control.
 3. **mTLS for Multi-Host Inter-Service Communication:** In distributed multi-host deployments, mutual TLS (mTLS) with short-lived X.509 client certificates can supplement or supersede shared-secret authentication.
 4. **Automated Event Pruning:** Schedule periodic pruning of completed/failed `AgentRunEvent` and checkpoint records according to organization retention policies (default: 90 days for runs, 30 days for checkpoints).
 5. **pgvector Index Optimization:** Regularly monitor `RepositoryIndex` generations and run `VACUUM ANALYZE` on `CodeChunk` tables to maintain HNSW vector index recall accuracy and performance.

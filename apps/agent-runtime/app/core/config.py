@@ -6,10 +6,72 @@ using Pydantic Settings. Production environments strictly disallow insecure
 or missing settings.
 """
 
-from typing import Literal
+import json
+from typing import Annotated, Any, Literal
 
 from pydantic import SecretStr, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+def parse_mcp_list_setting(
+    raw_value: Any,
+    *,
+    field_name: str,
+    default: list[str] | None = None,
+    validate_hosts: bool = False,
+) -> list[str]:
+    """Parse a JSON array or CSV list setting consistently, failing closed on malformed input."""
+    if raw_value is None:
+        items: list[Any] = list(default or [])
+    elif isinstance(raw_value, (list, tuple)):
+        items = list(raw_value)
+    elif isinstance(raw_value, str):
+        trimmed = raw_value.strip()
+        if not trimmed:
+            return []
+        if trimmed.startswith("{") or (trimmed.startswith("[") != trimmed.endswith("]")):
+            raise ValueError(
+                f"Malformed list syntax for {field_name}; expected a JSON string array or comma-separated list."
+            )
+        if trimmed.startswith("["):
+            try:
+                parsed = json.loads(trimmed)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Malformed JSON array for {field_name}: {exc.msg}") from None
+            if not isinstance(parsed, list) or any(not isinstance(item, str) for item in parsed):
+                raise ValueError(f"{field_name} JSON value must be an array of strings.")
+            items = parsed
+        else:
+            if any(ch in trimmed for ch in '[]{}";\x00\n\r\''):
+                raise ValueError(f"Malformed characters in list configuration for {field_name}.")
+            raw_parts = [part.strip() for part in trimmed.split(",")]
+            if all(not part for part in raw_parts):
+                raise ValueError(f"Malformed empty comma list for {field_name}.")
+            items = [part for part in raw_parts if part]
+    else:
+        raise ValueError(f"Invalid type for {field_name}; expected list or string.")
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw_item in items:
+        if not isinstance(raw_item, str):
+            raise ValueError(f"{field_name} entries must be strings.")
+        item = raw_item.strip()
+        if not item:
+            continue
+        if any(ch.isspace() or ch in '[]{}";\x00\n\r\'' for ch in item):
+            raise ValueError(
+                f"Invalid entry in {field_name}; entries cannot contain whitespace, quotes, or brackets."
+            )
+        if validate_hosts:
+            host_item = item.lower().rstrip(".")
+            if not host_item or "://" in host_item or "/" in host_item or host_item in ("*", "*."):
+                raise ValueError(f"Invalid host allowlist entry '{item}' in {field_name}.")
+            item = host_item
+        if item not in seen:
+            seen.add(item)
+            cleaned.append(item)
+    return cleaned
 
 
 class Settings(BaseSettings):
@@ -136,6 +198,28 @@ class Settings(BaseSettings):
     # Loses state on restart — never set False in production.
     checkpoint_enabled: bool = True
 
+    # ---------------------------------------------------------------------------
+    # Step 16 — MCP Tool System Configuration
+    # ---------------------------------------------------------------------------
+
+    mcp_enabled: bool = True
+    mcp_allow_stdio: bool = False
+    mcp_stdio_allowed_commands: Annotated[list[str], NoDecode] = ["python", "python3", "uvx", "npx", "node"]
+    mcp_require_https: bool = True
+    mcp_allow_localhost: bool = False
+    mcp_allowed_hosts: Annotated[list[str], NoDecode] = []
+    mcp_max_connections: int = 16
+    mcp_connect_timeout_seconds: float = 10.0
+    mcp_tool_timeout_seconds: float = 30.0
+    mcp_max_tool_calls_per_run: int = 15
+    mcp_max_consecutive_failures: int = 3
+    mcp_max_response_bytes: int = 64 * 1024
+    mcp_max_schema_bytes: int = 32 * 1024
+    mcp_database_readonly_url: SecretStr | None = None
+    mcp_docker_proxy_url: str | None = None
+    mcp_browser_allowed_domains: Annotated[list[str], NoDecode] = []
+    nex_workspace_root: str = "/workspaces"
+
     @field_validator("internal_service_secret")
     @classmethod
     def validate_service_secret(cls, v: str) -> str:
@@ -236,6 +320,84 @@ class Settings(BaseSettings):
     def validate_embedding_max_retries(cls, v: int) -> int:
         if not (0 <= v <= 10):
             raise ValueError("embedding_max_retries must be between 0 and 10")
+        return v
+
+    @field_validator("mcp_max_connections", "mcp_max_tool_calls_per_run", "mcp_max_consecutive_failures")
+    @classmethod
+    def validate_mcp_positive_bounds(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError("MCP positive limit settings must be at least 1")
+        return v
+
+    @field_validator("mcp_connect_timeout_seconds", "mcp_tool_timeout_seconds")
+    @classmethod
+    def validate_mcp_timeouts(cls, v: float) -> float:
+        if v <= 0 or v > 300:
+            raise ValueError("MCP timeouts must be > 0 and <= 300 seconds")
+        return v
+
+    @field_validator("mcp_stdio_allowed_commands", mode="before")
+    @classmethod
+    def validate_mcp_stdio_allowed_commands(cls, v: Any) -> list[str]:
+        return parse_mcp_list_setting(
+            v,
+            field_name="MCP_STDIO_ALLOWED_COMMANDS",
+            default=["python", "python3", "uvx", "npx", "node"],
+            validate_hosts=False,
+        )
+
+    @field_validator("mcp_allowed_hosts", mode="before")
+    @classmethod
+    def validate_mcp_allowed_hosts(cls, v: Any) -> list[str]:
+        return parse_mcp_list_setting(
+            v,
+            field_name="MCP_ALLOWED_HOSTS",
+            default=[],
+            validate_hosts=True,
+        )
+
+    @field_validator("mcp_browser_allowed_domains", mode="before")
+    @classmethod
+    def validate_mcp_browser_allowed_domains(cls, v: Any) -> list[str]:
+        return parse_mcp_list_setting(
+            v,
+            field_name="MCP_BROWSER_ALLOWED_DOMAINS",
+            default=[],
+            validate_hosts=True,
+        )
+
+    @field_validator("mcp_database_readonly_url", "mcp_docker_proxy_url", mode="before")
+    @classmethod
+    def normalize_optional_mcp_adapter_urls(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            trimmed = v.strip()
+            return trimmed if trimmed else None
+        return v
+
+    @field_validator("mcp_docker_proxy_url")
+    @classmethod
+    def validate_mcp_docker_proxy_url(cls, v: str | None) -> str | None:
+        if v is not None and not v.startswith(("http://", "https://")):
+            raise ValueError("MCP_DOCKER_PROXY_URL must start with http:// or https://")
+        return v
+
+    @field_validator("nex_workspace_root")
+    @classmethod
+    def validate_nex_workspace_root(cls, v: str) -> str:
+        clean = (v or "").strip()
+        if not clean or "\x00" in clean or ".." in clean or not clean.startswith("/"):
+            raise ValueError("NEX_WORKSPACE_ROOT must be an absolute path without '..' segments")
+        norm = clean.rstrip("/") or "/"
+        for forbidden in ("/", "/etc", "/proc", "/sys", "/root", "/run/secrets", "/var/run", "/boot", "/dev"):
+            if norm == forbidden or (forbidden != "/" and norm.startswith(f"{forbidden}/")):
+                raise ValueError(f"NEX_WORKSPACE_ROOT cannot target restricted path '{forbidden}'")
+        return norm
+
+    @field_validator("mcp_max_response_bytes", "mcp_max_schema_bytes")
+    @classmethod
+    def validate_mcp_byte_limits(cls, v: int) -> int:
+        if v < 1024 or v > 2 * 1024 * 1024:
+            raise ValueError("MCP byte limits must be between 1024 and 2097152 bytes")
         return v
 
 

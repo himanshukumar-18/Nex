@@ -44,6 +44,11 @@ TOOL_STARTED = "tool.started"
 TOOL_COMPLETED = "tool.completed"
 TOOL_FAILED = "tool.failed"
 
+MCP_DISCOVERY_COMPLETED = "mcp.discovery.completed"
+MCP_POLICY_DENIED = "mcp.policy.denied"
+MCP_APPROVAL_REQUESTED = "mcp.approval.requested"
+MCP_APPROVAL_RESOLVED = "mcp.approval.resolved"
+
 LLM_REQUEST_STARTED = "llm.request.started"
 LLM_REQUEST_COMPLETED = "llm.request.completed"
 LLM_REQUEST_FAILED = "llm.request.failed"

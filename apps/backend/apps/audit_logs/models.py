@@ -70,6 +70,46 @@ class SecurityAuditEvent(BaseModel):
             "agent_run_cancelled",
             "Agent Run Cancelled",
         )
+        MCP_SERVER_CREATED = (
+            "mcp_server_created",
+            "MCP Server Created",
+        )
+        MCP_SERVER_UPDATED = (
+            "mcp_server_updated",
+            "MCP Server Updated",
+        )
+        MCP_SERVER_DELETED = (
+            "mcp_server_deleted",
+            "MCP Server Deleted",
+        )
+        MCP_SERVER_CONNECTED = (
+            "mcp_server_connected",
+            "MCP Server Connected",
+        )
+        MCP_TOOL_UPDATED = (
+            "mcp_tool_updated",
+            "MCP Tool Updated",
+        )
+        MCP_PERMISSION_UPDATED = (
+            "mcp_permission_updated",
+            "MCP Permission Updated",
+        )
+        MCP_TOOL_EXECUTED = (
+            "mcp_tool_executed",
+            "MCP Tool Executed",
+        )
+        MCP_TOOL_DENIED = (
+            "mcp_tool_denied",
+            "MCP Tool Denied",
+        )
+        MCP_APPROVAL_REQUESTED = (
+            "mcp_approval_requested",
+            "MCP Approval Requested",
+        )
+        MCP_APPROVAL_DECIDED = (
+            "mcp_approval_decided",
+            "MCP Approval Decided",
+        )
 
     event_type = models.CharField(
         max_length=64,

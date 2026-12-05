@@ -8,6 +8,8 @@ import Skeleton from '@/components/ui/Skeleton';
 import EmptyState from '@/components/feedback/EmptyState';
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/Table';
 import { repositoryApi } from '@/services/repositoryApi';
+import { mcpApi } from '@/services/mcpApi';
+import Alert from '@/components/feedback/Alert';
 import {
   ShieldCheck,
   ShieldAlert,
@@ -16,9 +18,11 @@ import {
   Terminal,
   Lock,
   CheckCircle2,
+  XCircle,
   Clock,
   FileCode,
   GitBranch,
+  Plug,
 } from 'lucide-react';
 
 export function ApprovalsPage() {
@@ -27,6 +31,10 @@ export function ApprovalsPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [pendingOps, setPendingOps] = useState([]);
   const [allOps, setAllOps] = useState([]);
+  const [pendingMcpApprovals, setPendingMcpApprovals] = useState([]);
+  const [allMcpApprovals, setAllMcpApprovals] = useState([]);
+  const [decidingId, setDecidingId] = useState(null);
+  const [actionNotice, setActionNotice] = useState(null);
 
   const fetchData = useCallback(async (isRefresh = false) => {
     if (isRefresh) {
@@ -36,9 +44,11 @@ export function ApprovalsPage() {
     }
 
     try {
-      const [pendingRes, allRes] = await Promise.allSettled([
+      const [pendingRes, allRes, mcpPendingRes, mcpAllRes] = await Promise.allSettled([
         repositoryApi.getOperations(null, { status: 'pending' }),
         repositoryApi.getOperations(null, { pageSize: 20 }),
+        mcpApi?.getApprovals ? mcpApi.getApprovals({ status: 'pending' }) : Promise.resolve({ approvals: [] }),
+        mcpApi?.getApprovals ? mcpApi.getApprovals() : Promise.resolve({ approvals: [] }),
       ]);
 
       if (pendingRes.status === 'fulfilled') {
@@ -51,6 +61,12 @@ export function ApprovalsPage() {
         const list = Array.isArray(data?.results) ? data.results : Array.isArray(data) ? data : [];
         setAllOps(list);
       }
+      if (mcpPendingRes.status === 'fulfilled' && mcpPendingRes.value?.approvals) {
+        setPendingMcpApprovals(mcpPendingRes.value.approvals);
+      }
+      if (mcpAllRes.status === 'fulfilled' && mcpAllRes.value?.approvals) {
+        setAllMcpApprovals(mcpAllRes.value.approvals);
+      }
     } catch {
       // Safe fallback
     } finally {
@@ -62,6 +78,25 @@ export function ApprovalsPage() {
   useEffect(() => {
     fetchData(false);
   }, [fetchData]);
+
+  const handleMcpDecision = async (approvalId, approved) => {
+    setDecidingId(approvalId);
+    setActionNotice(null);
+    try {
+      await mcpApi.decideApproval(approvalId, {
+        approved,
+        reason: approved ? 'Approved via Approvals Console' : 'Rejected via Approvals Console',
+      });
+      setActionNotice(`MCP approval request ${approved ? 'approved' : 'rejected'}.`);
+      await fetchData(true);
+    } catch (err) {
+      setActionNotice(err?.message || 'Failed to submit MCP approval decision.');
+    } finally {
+      setDecidingId(null);
+    }
+  };
+
+  const totalPendingCount = pendingOps.length + pendingMcpApprovals.length;
 
   const getRiskBadge = (level) => {
     const lvl = (level || 'LOW').toUpperCase();
@@ -98,7 +133,7 @@ export function ApprovalsPage() {
     {
       id: 'pending',
       label: 'PENDING APPROVALS',
-      count: pendingOps.length,
+      count: totalPendingCount,
       icon: <Clock className="w-3.5 h-3.5" />,
     },
     {
@@ -109,7 +144,7 @@ export function ApprovalsPage() {
     {
       id: 'history',
       label: 'AUDIT & VERIFICATION TRAIL',
-      count: allOps.length,
+      count: allOps.length + allMcpApprovals.length,
       icon: <FileCode className="w-3.5 h-3.5" />,
     },
   ];
@@ -122,8 +157,8 @@ export function ApprovalsPage() {
         title="HUMAN-IN-THE-LOOP APPROVALS"
         description="Pending tool executions, destructive operations, Git state mutations, and pull request authorizations."
         badge={
-          <Badge variant={pendingOps.length > 0 ? 'warning' : 'success'} dot>
-            {pendingOps.length} PENDING
+          <Badge variant={totalPendingCount > 0 ? 'warning' : 'success'} dot>
+            {totalPendingCount} PENDING
           </Badge>
         }
         actions={
@@ -139,6 +174,12 @@ export function ApprovalsPage() {
         }
       />
 
+      {actionNotice && (
+        <Alert variant="info" title="APPROVAL STATUS UPDATED" onDismiss={() => setActionNotice(null)}>
+          {actionNotice}
+        </Alert>
+      )}
+
       <Tabs tabs={tabs} activeTab={activeTab} onChange={setActiveTab} />
 
       {/* Tab 1: Pending Approvals */}
@@ -150,56 +191,118 @@ export function ApprovalsPage() {
                 <Skeleton key={i} className="h-20 w-full" />
               ))}
             </div>
-          ) : pendingOps.length === 0 ? (
+          ) : totalPendingCount === 0 ? (
             <EmptyState
               icon={<ShieldCheck className="w-6 h-6 text-status-success" />}
               title="NO PENDING APPROVALS"
               description="All autonomous operations have completed or require no manual operator confirmation at this time."
             />
           ) : (
-            <div className="flex flex-col gap-3">
-              <div className="p-4 bg-status-warning/10 border border-status-warning/40 rounded flex items-start gap-3">
-                <AlertTriangle className="w-5 h-5 text-status-warning shrink-0 mt-0.5" />
-                <div className="text-xs font-mono text-text-secondary leading-relaxed">
-                  <span className="text-text-primary font-semibold">Human Authorization Required:</span> The following Git operations require explicit operator confirmation before execution according to the NEX Security Policy.
+            <div className="flex flex-col gap-4">
+              {pendingMcpApprovals.length > 0 && (
+                <div className="flex flex-col gap-3">
+                  <div className="p-3 bg-surface-elevated border border-accent-primary/40 rounded flex items-center gap-2">
+                    <Plug className="w-4 h-4 text-accent-secondary" />
+                    <span className="text-xs font-mono font-bold uppercase text-text-primary">
+                      PENDING MCP TOOL EXECUTION APPROVALS ({pendingMcpApprovals.length})
+                    </span>
+                  </div>
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>MCP TOOL</TableHead>
+                        <TableHead>ARGUMENTS PREVIEW</TableHead>
+                        <TableHead>RISK</TableHead>
+                        <TableHead>STATUS</TableHead>
+                        <TableHead>ACTION</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {pendingMcpApprovals.map((appr) => (
+                        <TableRow key={appr.id}>
+                          <TableCell className="font-mono text-xs font-semibold text-accent-secondary">
+                            {appr.tool_name}
+                          </TableCell>
+                          <TableCell className="font-mono text-[11px] text-text-secondary max-w-xs truncate">
+                            {JSON.stringify(appr.arguments_sanitized || {})}
+                          </TableCell>
+                          <TableCell>{getRiskBadge(appr.risk_level)}</TableCell>
+                          <TableCell>{getStatusBadge(appr.status)}</TableCell>
+                          <TableCell>
+                            <div className="flex items-center gap-1.5">
+                              <Button
+                                variant="primary"
+                                size="sm"
+                                leftIcon={<CheckCircle2 className="w-3 h-3" />}
+                                disabled={decidingId === appr.id}
+                                onClick={() => handleMcpDecision(appr.id, true)}
+                              >
+                                Approve
+                              </Button>
+                              <Button
+                                variant="danger"
+                                size="sm"
+                                leftIcon={<XCircle className="w-3 h-3" />}
+                                disabled={decidingId === appr.id}
+                                onClick={() => handleMcpDecision(appr.id, false)}
+                              >
+                                Reject
+                              </Button>
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
                 </div>
-              </div>
+              )}
 
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>OPERATION</TableHead>
-                    <TableHead>REPOSITORY / TARGET</TableHead>
-                    <TableHead>RISK LEVEL</TableHead>
-                    <TableHead>STATUS</TableHead>
-                    <TableHead>REQUESTED AT</TableHead>
-                    <TableHead>CORRELATION ID</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {pendingOps.map((op) => (
-                    <TableRow key={op.id}>
-                      <TableCell className="font-semibold text-text-primary">
-                        <div className="flex items-center gap-2">
-                          <Terminal className="w-3.5 h-3.5 text-accent-primary" />
-                          <span className="uppercase">{op.operation_type || 'GIT OPERATION'}</span>
-                        </div>
-                      </TableCell>
-                      <TableCell className="text-text-secondary">
-                        {op.target_branch ? `branch: ${op.target_branch}` : (op.repository_full_name || 'local workspace')}
-                      </TableCell>
-                      <TableCell>{getRiskBadge(op.risk_level)}</TableCell>
-                      <TableCell>{getStatusBadge(op.status)}</TableCell>
-                      <TableCell className="text-text-secondary">
-                        {op.created_at ? new Date(op.created_at).toLocaleTimeString() : 'N/A'}
-                      </TableCell>
-                      <TableCell className="text-text-secondary font-mono text-[11px]">
-                        {op.correlation_id ? `${op.correlation_id.slice(0, 8)}...` : 'N/A'}
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
+              {pendingOps.length > 0 && (
+                <div className="flex flex-col gap-3">
+                  <div className="p-4 bg-status-warning/10 border border-status-warning/40 rounded flex items-start gap-3">
+                    <AlertTriangle className="w-5 h-5 text-status-warning shrink-0 mt-0.5" />
+                    <div className="text-xs font-mono text-text-secondary leading-relaxed">
+                      <span className="text-text-primary font-semibold">Human Authorization Required:</span> The following Git operations require explicit operator confirmation before execution according to the NEX Security Policy.
+                    </div>
+                  </div>
+
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>OPERATION</TableHead>
+                        <TableHead>REPOSITORY / TARGET</TableHead>
+                        <TableHead>RISK LEVEL</TableHead>
+                        <TableHead>STATUS</TableHead>
+                        <TableHead>REQUESTED AT</TableHead>
+                        <TableHead>CORRELATION ID</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {pendingOps.map((op) => (
+                        <TableRow key={op.id}>
+                          <TableCell className="font-semibold text-text-primary">
+                            <div className="flex items-center gap-2">
+                              <Terminal className="w-3.5 h-3.5 text-accent-primary" />
+                              <span className="uppercase">{op.operation_type || 'GIT OPERATION'}</span>
+                            </div>
+                          </TableCell>
+                          <TableCell className="text-text-secondary">
+                            {op.target_branch ? `branch: ${op.target_branch}` : (op.repository_full_name || 'local workspace')}
+                          </TableCell>
+                          <TableCell>{getRiskBadge(op.risk_level)}</TableCell>
+                          <TableCell>{getStatusBadge(op.status)}</TableCell>
+                          <TableCell className="text-text-secondary">
+                            {op.created_at ? new Date(op.created_at).toLocaleTimeString() : 'N/A'}
+                          </TableCell>
+                          <TableCell className="text-text-secondary font-mono text-[11px]">
+                            {op.correlation_id ? `${op.correlation_id.slice(0, 8)}...` : 'N/A'}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              )}
             </div>
           )}
         </div>

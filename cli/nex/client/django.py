@@ -431,4 +431,85 @@ class NexDjangoClient(AbstractContextManager["NexDjangoClient"]):
                     elif line.startswith("data:"):
                         data_lines.append(line[5:].strip())
 
+    # ── MCP Tool System (Step 16) ────────────────────────────────────────────
+
+    def get_mcp_servers(
+        self,
+        *,
+        repository_id: str | None = None,
+        transport: str | None = None,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {}
+        if repository_id:
+            params["repository_id"] = repository_id
+        if transport:
+            params["transport"] = transport
+        data = self.request("GET", "/mcp/servers/", params=params or None)
+        servers = data.get("servers")
+        return [s for s in servers if isinstance(s, dict)] if isinstance(servers, list) else []
+
+    def get_mcp_server(self, server_id: str) -> dict[str, Any]:
+        return self.request("GET", f"/mcp/servers/{server_id}/")
+
+    def create_mcp_server(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request("POST", "/mcp/servers/", json=payload)
+
+    def delete_mcp_server(self, server_id: str) -> dict[str, Any]:
+        return self.request("DELETE", f"/mcp/servers/{server_id}/")
+
+    def connect_mcp_server(self, server_id: str) -> dict[str, Any]:
+        return self.request("POST", f"/mcp/servers/{server_id}/connect/", json={})
+
+    def disconnect_mcp_server(self, server_id: str) -> dict[str, Any]:
+        return self.request("POST", f"/mcp/servers/{server_id}/disconnect/", json={})
+
+    def refresh_mcp_server(self, server_id: str) -> dict[str, Any]:
+        return self.request("POST", f"/mcp/servers/{server_id}/refresh/", json={})
+
+    def test_mcp_server(self, server_id: str) -> dict[str, Any]:
+        return self.request("POST", f"/mcp/servers/{server_id}/test/", json={})
+
+    def get_mcp_server_health(self, server_id: str) -> dict[str, Any]:
+        return self.request("GET", f"/mcp/servers/{server_id}/health/")
+
+    def get_mcp_tools(
+        self,
+        *,
+        server_id: str | None = None,
+        risk_level: str | None = None,
+        search: str | None = None,
+        only_available: bool = False,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {}
+        if server_id:
+            params["server_id"] = server_id
+        if risk_level:
+            params["risk_level"] = risk_level
+        if search:
+            params["search"] = search
+        if only_available:
+            params["only_available"] = "true"
+        data = self.request("GET", "/mcp/tools/", params=params or None)
+        tools = data.get("tools")
+        return [t for t in tools if isinstance(t, dict)] if isinstance(tools, list) else []
+
+    def get_mcp_approvals(self, *, status: str | None = None) -> list[dict[str, Any]]:
+        params = {"status": status} if status else None
+        data = self.request("GET", "/mcp/approvals/", params=params)
+        items = data.get("approvals")
+        return [a for a in items if isinstance(a, dict)] if isinstance(items, list) else []
+
+    def decide_mcp_approval(
+        self,
+        approval_id: str,
+        *,
+        approved: bool,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        return self.request(
+            "POST",
+            f"/mcp/approvals/{approval_id}/decide/",
+            json={"approved": approved, "reason": reason},
+        )
+
 

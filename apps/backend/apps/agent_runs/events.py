@@ -50,6 +50,12 @@ TOOL_STARTED = "tool.started"
 TOOL_COMPLETED = "tool.completed"
 TOOL_FAILED = "tool.failed"
 
+# MCP governance & discovery activity
+MCP_DISCOVERY_COMPLETED = "mcp.discovery.completed"
+MCP_POLICY_DENIED = "mcp.policy.denied"
+MCP_APPROVAL_REQUESTED = "mcp.approval.requested"
+MCP_APPROVAL_RESOLVED = "mcp.approval.resolved"
+
 # LLM activity
 LLM_REQUEST_STARTED = "llm.request.started"
 LLM_REQUEST_COMPLETED = "llm.request.completed"
@@ -109,6 +115,10 @@ CATALOG_EVENTS: frozenset[str] = frozenset(
         TOOL_STARTED,
         TOOL_COMPLETED,
         TOOL_FAILED,
+        MCP_DISCOVERY_COMPLETED,
+        MCP_POLICY_DENIED,
+        MCP_APPROVAL_REQUESTED,
+        MCP_APPROVAL_RESOLVED,
         LLM_REQUEST_STARTED,
         LLM_REQUEST_COMPLETED,
         LLM_REQUEST_FAILED,

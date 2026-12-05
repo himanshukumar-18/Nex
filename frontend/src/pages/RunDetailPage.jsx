@@ -10,6 +10,7 @@ import ConfirmDialog from '@/components/ui/ConfirmDialog';
 import { RunObservabilityPanel } from '@/components/runs/RunObservabilityPanel';
 import { InspectionReportViewer } from '@/components/runs/InspectionReportViewer';
 import { runsApi } from '@/services/runsApi';
+import { mcpApi } from '@/services/mcpApi';
 import {
   ChevronLeft,
   Clock,
@@ -17,6 +18,7 @@ import {
   Ban,
   RefreshCw,
   CheckCircle2,
+  XCircle,
   AlertCircle,
   Cpu,
   FileSearch,
@@ -27,6 +29,7 @@ import {
   FolderGit2,
   ShieldAlert,
   HelpCircle,
+  Plug,
 } from 'lucide-react';
 
 const STATUS_VARIANT = {
@@ -101,6 +104,10 @@ export function RunDetailPage() {
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const [cancelLoading, setCancelLoading] = useState(false);
   const [cancelError, setCancelError] = useState(null);
+  const [mcpExecutions, setMcpExecutions] = useState([]);
+  const [mcpApprovals, setMcpApprovals] = useState([]);
+  const [approvalBusy, setApprovalBusy] = useState(false);
+  const [approvalNotice, setApprovalNotice] = useState(null);
 
   const fetchRun = useCallback(
     async (isRefresh = false) => {
@@ -112,10 +119,19 @@ export function RunDetailPage() {
       }
 
       try {
-        const [runData, telData] = await Promise.allSettled([
+        const [runData, telData, mcpExecRes, mcpApprRes] = await Promise.allSettled([
           runsApi.getRun(runId),
           runsApi.getRunTelemetry(runId),
+          mcpApi?.getExecutions ? mcpApi.getExecutions({ agent_run_id: runId }) : Promise.resolve({ executions: [] }),
+          mcpApi?.getApprovals ? mcpApi.getApprovals({ agent_run_id: runId }) : Promise.resolve({ approvals: [] }),
         ]);
+
+        if (mcpExecRes.status === 'fulfilled' && mcpExecRes.value?.executions) {
+          setMcpExecutions(mcpExecRes.value.executions);
+        }
+        if (mcpApprRes.status === 'fulfilled' && mcpApprRes.value?.approvals) {
+          setMcpApprovals(mcpApprRes.value.approvals);
+        }
 
         if (runData.status === 'fulfilled' && runData.value) {
           setRun(runData.value);
@@ -207,6 +223,15 @@ export function RunDetailPage() {
       icon: <Database size={14} />,
     });
 
+    if (mcpExecutions.length > 0 || mcpApprovals.length > 0) {
+      list.push({
+        id: 'mcp',
+        label: 'MCP Tools',
+        icon: <Plug size={14} />,
+        count: mcpExecutions.length + mcpApprovals.length,
+      });
+    }
+
     if (run?.status === 'failed' || run?.error) {
       list.push({
         id: 'diagnostics',
@@ -216,7 +241,40 @@ export function RunDetailPage() {
     }
 
     return list;
-  }, [run]);
+  }, [run, mcpExecutions.length, mcpApprovals.length]);
+
+  const pendingMcpForRun = useMemo(
+    () => mcpApprovals.find((a) => a.status === 'pending'),
+    [mcpApprovals]
+  );
+
+  const handleRunApprovalDecision = useCallback(
+    async (approved) => {
+      if (!run) return;
+      setApprovalBusy(true);
+      setApprovalNotice(null);
+      try {
+        if (pendingMcpForRun && mcpApi?.decideApproval) {
+          await mcpApi.decideApproval(pendingMcpForRun.id, {
+            approved,
+            reason: approved ? 'Approved in Run Detail Console' : 'Rejected in Run Detail Console',
+          });
+        } else if (runsApi?.approveRun) {
+          await runsApi.approveRun(run.id, {
+            approved,
+            reason: approved ? 'Approved in Run Detail Console' : 'Rejected in Run Detail Console',
+          });
+        }
+        setApprovalNotice(`Run ${approved ? 'approved and resumed' : 'rejected and cancelled'}.`);
+        await fetchRun(true);
+      } catch (err) {
+        setApprovalNotice(err?.message || 'Failed to submit approval decision.');
+      } finally {
+        setApprovalBusy(false);
+      }
+    },
+    [run, pendingMcpForRun, fetchRun]
+  );
 
   // ── Loading skeleton ──
   if (loading) {
@@ -363,6 +421,51 @@ export function RunDetailPage() {
         </div>
       )}
 
+      {/* ── Human Approval Gate Banner ── */}
+      {(run.status === 'waiting_approval' || approvalNotice) && (
+        <div
+          className="p-4 bg-status-warning/10 border border-status-warning/40 rounded flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          data-testid="run-approval-banner"
+        >
+          <div className="flex flex-col gap-1">
+            <span className="text-xs font-mono font-bold text-text-primary uppercase">
+              {pendingMcpForRun
+                ? `MCP TOOL APPROVAL REQUIRED: ${pendingMcpForRun.tool_name}`
+                : 'HUMAN AUTHORIZATION REQUIRED'}
+            </span>
+            <span className="text-xs font-mono text-text-secondary">
+              {approvalNotice ||
+                pendingMcpForRun?.reason ||
+                'This run paused at a policy gate awaiting explicit operator confirmation.'}
+            </span>
+          </div>
+          {run.status === 'waiting_approval' && (
+            <div className="flex items-center gap-2 shrink-0">
+              <Button
+                variant="primary"
+                size="sm"
+                leftIcon={<CheckCircle2 size={14} />}
+                disabled={approvalBusy}
+                onClick={() => handleRunApprovalDecision(true)}
+                data-testid="approve-resume-btn"
+              >
+                Approve &amp; Resume
+              </Button>
+              <Button
+                variant="danger"
+                size="sm"
+                leftIcon={<XCircle size={14} />}
+                disabled={approvalBusy}
+                onClick={() => handleRunApprovalDecision(false)}
+                data-testid="reject-run-btn"
+              >
+                Reject Run
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* ── Tabbed View ── */}
       <div className="flex flex-col gap-4">
         <Tabs tabs={tabs} activeTab={activeTab} onChange={setActiveTab} />
@@ -476,7 +579,37 @@ export function RunDetailPage() {
           </div>
         )}
 
-        {/* Tab 4: Failure & Diagnostics */}
+            {/* Tab 4: MCP Tools Activity */}
+        {activeTab === 'mcp' && (
+          <div className="flex flex-col gap-4" data-testid="tab-content-mcp">
+            <div className="p-4 bg-surface-elevated border border-border rounded flex flex-col gap-3">
+              <span className="text-xs font-mono font-bold uppercase tracking-wider text-text-secondary">
+                MCP Execution &amp; Approval Activity ({mcpExecutions.length} executions)
+              </span>
+              {mcpExecutions.length === 0 ? (
+                <p className="text-xs font-mono text-text-secondary">No MCP tool executions recorded yet.</p>
+              ) : (
+                <div className="divide-y divide-border border border-border rounded overflow-hidden">
+                  {mcpExecutions.map((ex) => (
+                    <div key={ex.id} className="p-2.5 bg-bg-secondary flex items-center justify-between gap-2 text-xs font-mono">
+                      <span className="text-accent-secondary font-semibold">{ex.tool_name}</span>
+                      <div className="flex items-center gap-3">
+                        <Badge variant={ex.status === 'succeeded' ? 'success' : 'warning'} size="sm">
+                          {String(ex.status).toUpperCase()}
+                        </Badge>
+                        <span className="text-text-secondary">
+                          {ex.duration_ms != null ? `${Number(ex.duration_ms).toFixed(1)}ms` : '—'}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Tab 5: Failure & Diagnostics */}
         {activeTab === 'diagnostics' && (
           <div className="flex flex-col gap-4" data-testid="tab-content-diagnostics">
             <Alert variant="danger" title="AGENT RUN FAILURE DIAGNOSTICS">

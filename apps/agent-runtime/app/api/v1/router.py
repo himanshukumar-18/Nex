@@ -7,6 +7,7 @@ All routes under /api/v1 require internal service authentication.
 
 import datetime
 
+from app.api.v1.internal_mcp_router import internal_mcp_router
 from app.api.v1.internal_repo_router import internal_repo_router
 from app.api.v1.internal_router import internal_router
 from app.api.v1.schemas import (
@@ -22,6 +23,7 @@ from fastapi.responses import JSONResponse
 api_v1_router = APIRouter(prefix=settings.api_prefix)
 api_v1_router.include_router(internal_router)
 api_v1_router.include_router(internal_repo_router)
+api_v1_router.include_router(internal_mcp_router)
 
 
 @api_v1_router.get("/status", tags=["Status"])

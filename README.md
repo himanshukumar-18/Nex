@@ -2,7 +2,7 @@
 
 NEX is a proprietary, full-stack AI software engineering platform that helps developers understand, modify, test, review, and ship code through intelligent automation.
 
-> **Project status: Step 15 RAG & pgvector Hybrid Retrieval Completed & Fully Verified.** NEX extends its Repository Intelligence architecture with production-grade hybrid retrieval built on PostgreSQL 17 + pgvector, PostgreSQL full-text search (GIN), OpenAI embeddings, and LangGraph workflows. Highlights include: pgvector cosine similarity search (`CosineDistance` on `CodeChunk.embedding` with `HnswIndex vector_cosine_ops`); PostgreSQL FTS (`SearchVector`/`SearchQuery`/`SearchRank` + `GinIndex`) and exact identifier/path scoring combined via **Reciprocal Rank Fusion (`RRF k=60`)**; hardened centralized `LLMProvider` embeddings (`text-embedding-3-small`, 1536 dims, batching, empty-content handling, bounded exponential-backoff retries on transient errors, fast-fail on auth/config errors); incremental chunk-hash embedding reuse & missing-embedding backfill with `inventory_complete` deletion protection; internal runtime `/embed-query/` and Django `/api/v1/internal/repositories/<id>/search/` (`HasInternalServiceKey` + `run_id` ownership verification) with Nginx public block (`403`) on `/api/v1/internal/`; reusable LangGraph `retriever.py` + `InspectWorkflow` RAG evidence (`RAG-001`, `<untrusted_file_content>` injection escaping, explicit degradation reporting); CLI `nex repo search --mode hybrid|semantic|lexical`; and React Web Dashboard Intelligence & RAG search in `ProjectsPage.jsx`. Combined platform automated test coverage: **872 verified tests passing** (345 Django backend + 176 FastAPI agent-runtime [2 opt-in external live-OpenAI skipped] + 190 Python CLI + 161 React frontend across 27 files). Zero MyPy type errors (56 CLI files, 46 agent-runtime files), zero Ruff errors across modified Step 15 files, and clean Vite production build. All 6 Docker services healthy and operational.
+> **Project status: Step 16 MCP Tool System Implemented & Audited (Hardening Follow-Ups Tracked).** NEX operates as a **Model Context Protocol (MCP) Host & Client platform** built on top of Django, FastAPI, LangGraph, PostgreSQL + pgvector, Redis, Python CLI, and React. Capabilities implemented and tested include: official Python `mcp` client with Streamable HTTP, admin-only controlled STDIO, and in-memory internal adapters; SSRF protection, secret-ref isolation (`secret_file` under isolated `/run/secrets/mcp:ro`, reused GitHub App tokens, strict Fernet encryption); dynamic schema-validated tool registry with SHA-256 fingerprint tamper invalidation; centralized policy engine enforcing RBAC, repository/run isolation, per-run budgets, loop guards, and single-use human approvals; LangGraph `StructuredTool` & `MCPToolExecutionNode` pause/resume bridge (read-only evidence active in `InspectWorkflow`; interactive approval loop verified in graph tests); built-in adapters (`github` & `filesystem` protocol-tested with Compose workspace and repository-scoping caveats; `browser` opt-in allowlisted; `database` & `docker` disabled by default); Django `/api/v1/mcp/*` & internal `/api/v1/internal/mcp/*` APIs; CLI `nex mcp`; and React `/mcp` governance UI plus `ApprovalsPage` & `RunDetailPage` approval controls. See [docs/MCP_TOOL_SYSTEM.md](docs/MCP_TOOL_SYSTEM.md) for current readiness and caveats.
 
 ---
 
@@ -332,6 +332,20 @@ docker compose logs -f backend
 - **Frontend Development Proxy**:
   - In `frontend/vite.config.js`, both `/api` and `/health` are proxied to `http://localhost:8080`.
 
+### MCP Tool System Configuration & Security Hardening (Step 16)
+
+- **Compose Forwarding & Ownership**: Both `docker-compose.yml` and `docker-compose.prod.yml` forward runtime MCP execution budgets (`MCP_MAX_*`, `MCP_BROWSER_ALLOWED_DOMAINS`, `NEX_WORKSPACE_ROOT`) to `agent-runtime` and governance/secret variables (`MCP_APPROVAL_TTL_SECONDS`, `MCP_SECRETS_DIR`, `MCP_CREDENTIALS_ENCRYPTION_KEY`, `MCP_ALLOWED_ENV_VARS`) to `backend`, while keeping shared policy flags (`MCP_ENABLED`, `MCP_ALLOW_STDIO`, `MCP_STDIO_ALLOWED_COMMANDS`, `MCP_REQUIRE_HTTPS`, `MCP_ALLOW_LOCALHOST`, `MCP_ALLOWED_HOSTS`) synchronized.
+- **Host Env Var Hardening**: `bearer_env`, `header_env`, and STDIO `env_var_mappings` are restricted strictly to `admin` users, always reject platform secrets (`DJANGO_SECRET_KEY`, `INTERNAL_SERVICE_SECRET`, `DATABASE_URL`, `OPENAI_API_KEY`, etc.), and require explicit inclusion in `MCP_ALLOWED_ENV_VARS` (`[]` default) at both registration and runtime resolution.
+- **GitHub Repository Isolation & Token Refresh**: Built-in `github` adapter tools bind to verified `(user_id, repository_id, run_id)` sessions, mandate `run_id` + `user_id` on `source=mcp` repository intelligence lookups, and automatically refresh short-lived GitHub App installation tokens on expiry or HTTP `401`.
+- **Read-Only Repository Workspaces**: `./workspaces` (`${NEX_HOST_WORKSPACE_DIR:-./workspaces}` in prod) is bind-mounted read-only (`:ro`) at `/workspaces` inside `agent-runtime` only. Built-in `filesystem` tools resolve `<NEX_WORKSPACE_ROOT>/<repository_uuid>` strictly from authorized policy scope, forbid custom `working_dir` overrides, and treat host checkout provisioning as external (future writable workflows will require a dedicated disposable sandbox).
+- **List Format Consistency**: Use JSON string arrays (e.g., `MCP_ALLOWED_HOSTS=["mcp.example.com"]`) as the primary syntax (normalized CSV is also accepted; empty `""` or `[]` disables STDIO commands when set on `MCP_STDIO_ALLOWED_COMMANDS`; malformed syntax fails closed at startup).
+- **Dedicated MCP Secrets Mount**: Host `./secrets/mcp` is mounted read-only into `backend` at `/run/secrets/mcp:ro` with `MCP_SECRETS_DIR=/run/secrets/mcp`, isolating MCP `secret_file` credentials away from `/run/secrets/firebase-service-account.json` and `/run/secrets/github-app-private-key.pem`.
+- **Production Fernet Key Requirement**: In production (`DJANGO_SETTINGS_MODULE=config.settings.production`), `MCP_CREDENTIALS_ENCRYPTION_KEY` must be a valid 32-byte URL-safe base64 Fernet key when `MCP_ENABLED=true` (no `DJANGO_SECRET_KEY` fallback). Generate one with:
+  ```bash
+  python3 -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
+  ```
+- **Opt-In Infrastructure Adapters**: `MCP_DATABASE_READONLY_URL` and `MCP_DOCKER_PROXY_URL` remain unset/disabled until a dedicated read-only PostgreSQL user or read-only Docker HTTP proxy container is provisioned. See [docs/MCP_TOOL_SYSTEM.md](docs/MCP_TOOL_SYSTEM.md) for the complete reference.
+
 ---
 
 ## Agent Run Management & Execution Coordinator (Phase 1 & 2)
@@ -505,6 +519,7 @@ packages/           Shared library code
 infrastructure/     Dockerfiles (backend, agent-runtime, frontend), Nginx proxy, Redis template
 scripts/            Development automation scripts
 tests/              Cross-service test suites
+workspaces/         Read-only repository workspace root mounted at /workspaces in agent-runtime
 ```
 
 See [DIRECTORY.md](DIRECTORY.md) for the complete annotated tree, model standards, and operational guidelines.

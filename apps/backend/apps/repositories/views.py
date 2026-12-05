@@ -1286,16 +1286,48 @@ class InternalRepositoryIntelligenceView(APIView):
 
     def get(self, request: Request, id: str) -> Response:
         repo = get_object_or_404(Repository, id=id, is_active=True)
-        run_id = request.query_params.get("run_id")
+        source = (request.query_params.get("source") or request.headers.get("X-MCP-Source") or "").strip().lower()
+        run_id = (request.query_params.get("run_id") or "").strip()
+        user_id = (request.query_params.get("user_id") or "").strip()
+
+        if source == "mcp" and (not run_id or not user_id):
+            return Response(
+                {"error": "MCP repository intelligence access requires authorized run_id and user_id context."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        target_user = None
+        if user_id:
+            from django.contrib.auth import get_user_model
+
+            user_model = get_user_model()
+            target_user = user_model.objects.filter(id=user_id, is_active=True).first()
+            if not target_user or (repo.owner_id != target_user.id and not getattr(target_user, "is_admin", False)):
+                return Response(
+                    {"error": "User is not authorized for this repository."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
         if run_id:
             from apps.agent_runs.models import AgentRun
 
-            agent_run = AgentRun.objects.filter(id=run_id).first()
+            agent_run = AgentRun.objects.select_related("user").filter(id=run_id).first()
             if not agent_run or str(agent_run.repository_id) != str(repo.id):
                 return Response(
                     {"error": "AgentRun is not authorized for this repository."},
                     status=status.HTTP_403_FORBIDDEN,
                 )
+            if target_user is not None and str(agent_run.user_id) != str(target_user.id) and not getattr(target_user, "is_admin", False):
+                return Response(
+                    {"error": "AgentRun does not belong to specified user."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            if agent_run.user_id != repo.owner_id and not getattr(agent_run.user, "is_admin", False):
+                return Response(
+                    {"error": "AgentRun user does not own target repository."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
         data = get_repository_intelligence_overview(repo)
         return Response(data, status=status.HTTP_200_OK)
 

@@ -103,15 +103,17 @@ ENV PYTHONUNBUFFERED=1 \
 
 EXPOSE 8000
 
-# Exec-form ENTRYPOINT ensures the process is PID 1 and receives OS signals
-# (SIGTERM / SIGINT) directly. Gunicorn handles SIGTERM with graceful shutdown.
+# Exec-form CMD (without an ENTRYPOINT override) ensures gunicorn runs as PID 1
+# and receives OS signals (SIGTERM / SIGINT) directly when starting the server,
+# while allowing one-off management commands such as:
+#   docker compose -f docker-compose.prod.yml run --rm --no-deps backend python manage.py migrate
 #
 # Worker tuning:
 #   Start with 2 workers for the container sizing in docker-compose.prod.yml.
 #   A reasonable default is (2 × vCPU) + 1.
 #   Timeout: 30 s — request handling must complete within this window.
-ENTRYPOINT ["gunicorn"]
-CMD ["config.wsgi:application", \
+CMD ["gunicorn", \
+     "config.wsgi:application", \
      "--bind", "0.0.0.0:8000", \
      "--workers", "2", \
      "--timeout", "30", \

@@ -97,6 +97,8 @@ class ExecutionCoordinator:
         )
 
         # 3. Create workflow execution context
+        raw_cfg = dict(config) if isinstance(config, dict) else {}
+        extracted_uid = raw_cfg.pop("_nex_user_id", None)
         ctx = WorkflowContext(
             run_id=run_id,
             command=cmd,
@@ -104,7 +106,8 @@ class ExecutionCoordinator:
             target_path=target_path,
             repository_id=repository_id,
             commit_sha=commit_sha,
-            config=config or {},
+            user_id=str(extracted_uid) if extracted_uid else None,
+            config=raw_cfg,
             correlation_id=cid,
             attempt_id=attempt_id,
         )
@@ -435,19 +438,40 @@ class ExecutionCoordinator:
             from datetime import UTC, datetime
             if hasattr(workflow, "graph") and hasattr(workflow.graph, "aupdate_state"):
                 config = {"configurable": {"thread_id": run_id}}
-                decision_payload = {
+                mcp_approval_id = None
+                as_node = None
+                if hasattr(workflow.graph, "aget_state"):
+                    try:
+                        snap = await workflow.graph.aget_state(config)
+                        snap_values = getattr(snap, "values", None)
+                        if isinstance(snap_values, dict):
+                            pending = snap_values.get("pending_approval")
+                            if isinstance(pending, dict):
+                                mcp_approval_id = pending.get("approval_id")
+                                if not getattr(snap, "next", ()):
+                                    as_node = pending.get("resume_as_node")
+                    except Exception:
+                        pass
+
+                decision_payload: dict[str, Any] = {
                     "approved": True,
                     "actor_id": actor_id,
                     "reason": reason,
                     "decided_at": datetime.now(UTC).isoformat(),
                 }
-                await workflow.graph.aupdate_state(
-                    config=config,
-                    values={
+                if mcp_approval_id:
+                    decision_payload["mcp_approval_id"] = str(mcp_approval_id)
+
+                update_kwargs: dict[str, Any] = {
+                    "config": config,
+                    "values": {
                         "approval_decision": decision_payload,
                         "pending_approval": None,
                     },
-                )
+                }
+                if as_node and isinstance(as_node, str):
+                    update_kwargs["as_node"] = as_node
+                await workflow.graph.aupdate_state(**update_kwargs)
                 logger.info("Updated LangGraph checkpoint for run '%s' with approval decision", run_id)
         except Exception as exc:
             logger.warning("Notice: Checkpoint update during resume skipped or handled internally: %s", exc)
@@ -455,8 +479,10 @@ class ExecutionCoordinator:
         ctx = WorkflowContext(
             run_id=run_id,
             command=cmd,
+            user_id=actor_id or None,
             attempt_id=attempt_id,
             correlation_id=cid,
+            resume=True,
         )
 
         effective_timeout = settings.default_execution_timeout_seconds

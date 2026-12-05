@@ -70,3 +70,5 @@ secrets/
 firebase-service-account.json
 *.pem
 *.key
+workspaces/*
+!workspaces/.gitkeep

@@ -52,6 +52,7 @@ class AgentState(TypedDict):
     repository_id: str | None
     commit_sha: str | None
     correlation_id: str
+    user_id: str | None
 
     # LangChain message history — reduced with add_messages (append semantics)
     messages: Annotated[list[BaseMessage], add_messages]
@@ -67,6 +68,10 @@ class AgentState(TypedDict):
     pending_approval: dict[str, Any] | None
     approval_decision: dict[str, Any] | None
 
+    # MCP execution tracking (Step 16, non-secret telemetry only)
+    mcp_tool_calls: list[dict[str, Any]]
+    mcp_tool_results: list[dict[str, Any]]
+
     # Arbitrary per-run metadata (safe, non-secret values only)
     metadata: dict[str, Any]
 
@@ -80,6 +85,7 @@ def make_initial_state(
     repository_id: str | None = None,
     commit_sha: str | None = None,
     correlation_id: str = "",
+    user_id: str | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> AgentState:
     """
@@ -96,12 +102,15 @@ def make_initial_state(
         repository_id=repository_id,
         commit_sha=commit_sha,
         correlation_id=correlation_id,
+        user_id=user_id,
         messages=[],
         result=None,
         error=None,
         is_cancelled=False,
         pending_approval=None,
         approval_decision=None,
+        mcp_tool_calls=[],
+        mcp_tool_results=[],
         metadata=metadata or {},
     )
 
@@ -131,13 +140,42 @@ def validate_state_safety(state: AgentState, max_bytes: int = 512 * 1024) -> Non
 
             # Check value patterns for common token prefixes
             if isinstance(v, str):
-                if v.startswith("sk-") or v.startswith("ghp_") or v.startswith("gho_") or "BEGIN RSA PRIVATE KEY" in v:
+                if (
+                    v.startswith("sk-")
+                    or v.startswith("ghp_")
+                    or v.startswith("gho_")
+                    or v.startswith("nex_cli_")
+                    or "BEGIN RSA PRIVATE KEY" in v
+                    or "BEGIN PRIVATE KEY" in v
+                ):
                     raise StateSafetyError(
                         f"State safety violation: raw credential pattern detected in '{current_path}'.",
                         detail={"field": current_path},
                     )
             elif isinstance(v, dict):
                 _scan_dict(v, current_path)
+            elif isinstance(v, list):
+                _scan_list(v, current_path)
+
+    def _scan_list(items: list[Any], path: str) -> None:
+        for idx, item in enumerate(items):
+            item_path = f"{path}[{idx}]"
+            if isinstance(item, dict):
+                _scan_dict(item, item_path)
+            elif isinstance(item, list):
+                _scan_list(item, item_path)
+            elif isinstance(item, str):
+                if (
+                    item.startswith("sk-")
+                    or item.startswith("ghp_")
+                    or item.startswith("gho_")
+                    or item.startswith("nex_cli_")
+                    or "BEGIN RSA PRIVATE KEY" in item
+                ):
+                    raise StateSafetyError(
+                        f"State safety violation: raw credential pattern detected in '{item_path}'.",
+                        detail={"field": item_path},
+                    )
 
     meta = state.get("metadata")
     if isinstance(meta, dict):
@@ -145,6 +183,12 @@ def validate_state_safety(state: AgentState, max_bytes: int = 512 * 1024) -> Non
     res = state.get("result")
     if isinstance(res, dict):
         _scan_dict(res, "result")
+    mcp_calls = state.get("mcp_tool_calls")
+    if isinstance(mcp_calls, list):
+        _scan_list(mcp_calls, "mcp_tool_calls")
+    mcp_results = state.get("mcp_tool_results")
+    if isinstance(mcp_results, list):
+        _scan_list(mcp_results, "mcp_tool_results")
 
     # 2. Size bounding check
     try:
@@ -155,6 +199,8 @@ def validate_state_safety(state: AgentState, max_bytes: int = 512 * 1024) -> Non
                 "result": state.get("result"),
                 "error": state.get("error"),
                 "metadata": state.get("metadata"),
+                "mcp_tool_calls": state.get("mcp_tool_calls"),
+                "mcp_tool_results": state.get("mcp_tool_results"),
             },
             default=str,
         )

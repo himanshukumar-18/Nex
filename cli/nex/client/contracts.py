@@ -40,3 +40,34 @@ class RunSummary(BaseModel):
     created_at: str
     duration_ms: int | None = None
     summary: str | None = None
+
+
+class MCPServerSummary(BaseModel):
+    """Sanitized MCP server configuration & status returned by Django API."""
+
+    id: str
+    name: str
+    slug: str
+    transport: str
+    status: str
+    is_enabled: bool = True
+    is_builtin: bool = False
+    default_risk_level: str = "read"
+    tool_count: int = 0
+    last_error: str = ""
+    credential_summary: dict[str, Any] = {}
+
+
+class MCPToolSummary(BaseModel):
+    """Discovered MCP tool summary contract."""
+
+    id: str
+    server_id: str
+    server_slug: str
+    name: str
+    namespaced_name: str
+    risk_level: str
+    requires_approval: bool = False
+    is_enabled: bool = True
+    is_available: bool = True
+    schema_fingerprint: str = ""

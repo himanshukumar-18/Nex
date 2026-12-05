@@ -44,6 +44,7 @@ Usage in log filter (configured in settings.LOGGING):
 
 import contextvars
 import logging
+import re
 import uuid
 from collections.abc import Callable
 
@@ -126,6 +127,48 @@ class CorrelationIdMiddleware:
         if incoming and _is_valid_uuid4(incoming):
             return incoming.lower()
         return _generate_correlation_id()
+
+
+_LOG_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"((?:authorization|api_key|encryption_key|secret_key|password|secret|token)\s*[:=]\s*(?:Bearer\s+)?)[^\s,;&'\"}\]]+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"((?:postgres(?:ql)?|rediss?)://[^:\s/@]+:)[^@\s]+(@)", re.IGNORECASE), r"\1[REDACTED]\2"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9_]{12,}\b"), "[REDACTED]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}\b"), "[REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}\b"), "[REDACTED]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"), "[REDACTED]"),
+    (re.compile(r"\bgAAAAAB[A-Za-z0-9_\-=]{20,}\b"), "[REDACTED]"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED_PRIVATE_KEY]"),
+)
+
+
+def redact_sensitive_log_text(text: str) -> str:
+    """Redact credentials, Fernet ciphertexts, DSN passwords, and tokens from log text."""
+    cleaned = text
+    for pattern, replacement in _LOG_SECRET_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    return cleaned
+
+
+class SecretRedactionFilter(logging.Filter):
+    """Python logging filter that scrubs sensitive secrets from log messages and formatted tracebacks."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+        except Exception:
+            rendered = str(record.msg)
+        record.msg = redact_sensitive_log_text(rendered)
+        record.args = None
+        if record.exc_info and not record.exc_text:
+            try:
+                raw_exc = logging.Formatter().formatException(record.exc_info)
+                record.exc_text = redact_sensitive_log_text(raw_exc)
+            except Exception:
+                pass
+        elif record.exc_text:
+            record.exc_text = redact_sensitive_log_text(record.exc_text)
+        return True
 
 
 class CorrelationIdFilter(logging.Filter):

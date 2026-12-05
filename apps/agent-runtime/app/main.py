@@ -102,6 +102,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # Clean up connection pools gracefully
     logger.info("Agent runtime shutting down")
+    from app.mcp.manager import mcp_connection_manager
+
+    await mcp_connection_manager.shutdown()
     await close_http_client()
     await close_redis_pool()
 

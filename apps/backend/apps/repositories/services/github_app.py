@@ -13,6 +13,7 @@ import logging
 import os
 import secrets
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -95,7 +96,7 @@ class GitHubAppService:
         key_path = getattr(settings, "GITHUB_APP_PRIVATE_KEY_PATH", "")
         if key_path and os.path.exists(key_path):
             try:
-                with open(key_path, "r", encoding="utf-8") as f:
+                with open(key_path, encoding="utf-8") as f:
                     file_content = f.read().strip()
                 if cls._validate_pem_key(file_content):
                     return file_content
@@ -195,28 +196,30 @@ class GitHubAppService:
             raise GitHubAppError(f"Failed to connect to GitHub API: {exc}") from exc
 
     @classmethod
-    def get_installation_access_token(
+    def get_installation_token_with_expiry(
         cls,
         installation_id: int,
         permissions: dict[str, str] | None = None,
         force_refresh: bool = False,
-    ) -> str:
-        """Obtain a short-lived (1 hour) installation access token with Redis caching.
-
-        Args:
-            installation_id: Target installation ID.
-            permissions: Optional permission subset (least privilege).
-            force_refresh: If True, bypasses cache and mints a fresh token.
-
-        Returns:
-            The raw token string (e.g. 'ghs_...').
-        """
+    ) -> tuple[str, datetime]:
+        """Obtain a short-lived installation token and expiry timestamp with Redis caching."""
         cache_key = f"github:token:{installation_id}"
+        exp_cache_key = f"github:token_exp:{installation_id}"
 
         if not force_refresh:
             cached_token = cache.get(cache_key)
+            cached_exp = cache.get(exp_cache_key)
             if cached_token:
-                return str(cached_token)
+                now_ts = time.time()
+                if cached_exp is not None:
+                    try:
+                        exp_ts = float(cached_exp)
+                    except (TypeError, ValueError):
+                        exp_ts = now_ts + 3000.0
+                    if exp_ts > now_ts + 60.0:
+                        return str(cached_token), datetime.fromtimestamp(exp_ts, tz=UTC)
+                else:
+                    return str(cached_token), datetime.fromtimestamp(now_ts + 3000.0, tz=UTC)
 
         app_jwt = cls.generate_app_jwt()
         headers = cls.get_headers(app_jwt=app_jwt)
@@ -242,22 +245,40 @@ class GitHubAppService:
                     )
 
                 data = response.json()
-                token = data["token"]
+                token = str(data["token"])
                 expires_at_str = data.get("expires_at")
 
-                # Calculate cache TTL (expire 5 minutes prior to actual expiration)
+                now_ts = time.time()
+                exp_ts = now_ts + 3600.0
                 ttl_seconds = 3000  # Default ~50 minutes
                 if expires_at_str:
                     exp_dt = parse_datetime(expires_at_str)
                     if exp_dt:
-                        diff = (exp_dt.timestamp() - time.time()) - 300
+                        exp_ts = exp_dt.timestamp()
+                        diff = (exp_ts - now_ts) - 300
                         if diff > 60:
                             ttl_seconds = int(diff)
 
                 cache.set(cache_key, token, timeout=ttl_seconds)
-                return token
+                cache.set(exp_cache_key, exp_ts, timeout=ttl_seconds)
+                return token, datetime.fromtimestamp(exp_ts, tz=UTC)
         except httpx.RequestError as exc:
             raise GitHubAppError(f"Network error requesting installation token: {exc}") from exc
+
+    @classmethod
+    def get_installation_access_token(
+        cls,
+        installation_id: int,
+        permissions: dict[str, str] | None = None,
+        force_refresh: bool = False,
+    ) -> str:
+        """Obtain a short-lived (1 hour) installation access token with Redis caching."""
+        token, _ = cls.get_installation_token_with_expiry(
+            installation_id=installation_id,
+            permissions=permissions,
+            force_refresh=force_refresh,
+        )
+        return token
 
     @classmethod
     def revoke_cached_token(cls, installation_id: int) -> None:

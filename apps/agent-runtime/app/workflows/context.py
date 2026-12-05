@@ -22,9 +22,11 @@ class WorkflowContext:
     target_path: str = ""
     repository_id: str | None = None
     commit_sha: str | None = None
+    user_id: str | None = None
     config: dict[str, Any] = field(default_factory=dict)
     correlation_id: str = ""
     attempt_id: str = ""
+    resume: bool = False
     cancellation_event: asyncio.Event = field(default_factory=asyncio.Event)
 
     def is_cancelled(self) -> bool:

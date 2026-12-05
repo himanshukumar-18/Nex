@@ -474,6 +474,78 @@ class AgentRuntimeClient:
             custom_headers=headers if headers else None,
         )
 
+    # ── MCP Control Plane (Step 16) ──────────────────────────────────────────
+
+    def mcp_connect_server(
+        self,
+        payload: Dict[str, Any],
+        correlation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Connect an MCP server and discover its tools on FastAPI runtime."""
+        headers = {self.CORRELATION_ID_HEADER: correlation_id} if correlation_id else None
+        return self.request(
+            "POST",
+            "/api/v1/internal/mcp/servers/connect/",
+            json_data=payload,
+            custom_headers=headers,
+        )
+
+    def mcp_disconnect_server(
+        self,
+        server_id: str,
+        correlation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Disconnect an active MCP server session on FastAPI runtime."""
+        self._validate_path_segment(server_id, "server_id")
+        headers = {self.CORRELATION_ID_HEADER: correlation_id} if correlation_id else None
+        return self.request(
+            "POST",
+            f"/api/v1/internal/mcp/servers/{server_id}/disconnect/",
+            custom_headers=headers,
+        )
+
+    def mcp_refresh_server(
+        self,
+        server_id: str,
+        correlation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Re-discover tools/capabilities from an active MCP server."""
+        self._validate_path_segment(server_id, "server_id")
+        headers = {self.CORRELATION_ID_HEADER: correlation_id} if correlation_id else None
+        return self.request(
+            "POST",
+            f"/api/v1/internal/mcp/servers/{server_id}/refresh/",
+            custom_headers=headers,
+        )
+
+    def mcp_test_server(
+        self,
+        payload: Dict[str, Any],
+        correlation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Smoke-test connectivity & discovery for an MCP server configuration."""
+        headers = {self.CORRELATION_ID_HEADER: correlation_id} if correlation_id else None
+        return self.request(
+            "POST",
+            "/api/v1/internal/mcp/servers/test/",
+            json_data=payload,
+            custom_headers=headers,
+        )
+
+    def mcp_server_health(
+        self,
+        server_id: str,
+        correlation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Check live MCP server health status from FastAPI runtime."""
+        self._validate_path_segment(server_id, "server_id")
+        headers = {self.CORRELATION_ID_HEADER: correlation_id} if correlation_id else None
+        return self.request(
+            "GET",
+            f"/api/v1/internal/mcp/servers/{server_id}/health/",
+            custom_headers=headers,
+        )
+
     def get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return self.request("GET", path, params=params)
 

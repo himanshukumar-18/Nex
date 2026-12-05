@@ -5,9 +5,12 @@ Shared configuration imported by all environment-specific settings modules.
 Do not import this module directly; import development.py or production.py.
 """
 
+import json
 from pathlib import Path
+from typing import Any
 
 import environ
+from django.core.exceptions import ImproperlyConfigured
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -52,6 +55,7 @@ LOCAL_APPS: list[str] = [
     "apps.audit_logs",
     "apps.repositories",
     "apps.agent_runs",
+    "apps.mcp",
 ]
 
 INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
@@ -216,6 +220,9 @@ LOGGING = {
         "add_correlation_id": {
             "()": "apps.api.middleware.CorrelationIdFilter",
         },
+        "redact_secrets": {
+            "()": "apps.api.middleware.SecretRedactionFilter",
+        },
     },
     "formatters": {
         "json_line": {
@@ -231,13 +238,13 @@ LOGGING = {
             "class": "logging.StreamHandler",
             "stream": "ext://sys.stdout",
             "formatter": "json_line",
-            "filters": ["add_correlation_id"],
+            "filters": ["add_correlation_id", "redact_secrets"],
         },
         "stderr": {
             "class": "logging.StreamHandler",
             "stream": "ext://sys.stderr",
             "formatter": "json_line",
-            "filters": ["add_correlation_id"],
+            "filters": ["add_correlation_id", "redact_secrets"],
         },
     },
     "root": {
@@ -349,6 +356,113 @@ GITHUB_WEBHOOK_SECRET: str = env("GITHUB_WEBHOOK_SECRET", default="")
 GITHUB_APP_CALLBACK_URL: str = env(
     "GITHUB_APP_CALLBACK_URL", default="http://localhost:3000/settings"
 )
+
+# ---------------------------------------------------------------------------
+# MCP Tool System Configuration (Step 16)
+# ---------------------------------------------------------------------------
+
+def parse_mcp_list_value(
+    raw_value: Any,
+    *,
+    field_name: str,
+    default: list[str] | None = None,
+    validate_hosts: bool = False,
+) -> list[str]:
+    """Parse a JSON array or CSV MCP list configuration value, failing closed on malformed input."""
+    if raw_value is None:
+        items: list[Any] = list(default or [])
+    elif isinstance(raw_value, (list, tuple)):
+        items = list(raw_value)
+    elif isinstance(raw_value, str):
+        trimmed = raw_value.strip()
+        if not trimmed:
+            return []
+        if trimmed.startswith("{") or (trimmed.startswith("[") != trimmed.endswith("]")):
+            raise ValueError(
+                f"Malformed list syntax for {field_name}; expected a JSON string array or comma-separated list."
+            )
+        if trimmed.startswith("["):
+            try:
+                parsed = json.loads(trimmed)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Malformed JSON array for {field_name}: {exc.msg}") from None
+            if not isinstance(parsed, list) or any(not isinstance(item, str) for item in parsed):
+                raise ValueError(f"{field_name} JSON value must be an array of strings.")
+            items = parsed
+        else:
+            if any(ch in trimmed for ch in '[]{}";\x00\n\r\''):
+                raise ValueError(f"Malformed characters in list configuration for {field_name}.")
+            raw_parts = [part.strip() for part in trimmed.split(",")]
+            if all(not part for part in raw_parts):
+                raise ValueError(f"Malformed empty comma list for {field_name}.")
+            items = [part for part in raw_parts if part]
+    else:
+        raise ValueError(f"Invalid type for {field_name}; expected list or string.")
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw_item in items:
+        if not isinstance(raw_item, str):
+            raise ValueError(f"{field_name} entries must be strings.")
+        item = raw_item.strip()
+        if not item:
+            continue
+        if any(ch.isspace() or ch in '[]{}";\x00\n\r\'' for ch in item):
+            raise ValueError(
+                f"Invalid entry in {field_name}; entries cannot contain whitespace, quotes, or brackets."
+            )
+        if validate_hosts:
+            host_item = item.lower().rstrip(".")
+            if not host_item or "://" in host_item or "/" in host_item or host_item in ("*", "*."):
+                raise ValueError(f"Invalid host allowlist entry '{item}' in {field_name}.")
+            item = host_item
+        if item not in seen:
+            seen.add(item)
+            cleaned.append(item)
+    return cleaned
+
+
+def _load_mcp_list_env(
+    var_name: str,
+    *,
+    default: list[str],
+    validate_hosts: bool = False,
+) -> list[str]:
+    """Read raw environment variable without django-environ comma mangling and parse safely."""
+    raw = env.get_value(var_name, default=None)
+    try:
+        return parse_mcp_list_value(
+            raw,
+            field_name=var_name,
+            default=default,
+            validate_hosts=validate_hosts,
+        )
+    except ValueError as exc:
+        raise ImproperlyConfigured(str(exc)) from exc
+
+
+MCP_ENABLED: bool = env.bool("MCP_ENABLED", default=True)
+MCP_ALLOW_STDIO: bool = env.bool("MCP_ALLOW_STDIO", default=False)
+MCP_STDIO_ALLOWED_COMMANDS: list[str] = _load_mcp_list_env(
+    "MCP_STDIO_ALLOWED_COMMANDS",
+    default=["python", "python3", "uvx", "npx", "node"],
+    validate_hosts=False,
+)
+MCP_REQUIRE_HTTPS: bool = env.bool("MCP_REQUIRE_HTTPS", default=True)
+MCP_ALLOW_LOCALHOST: bool = env.bool("MCP_ALLOW_LOCALHOST", default=False)
+MCP_ALLOWED_HOSTS: list[str] = _load_mcp_list_env(
+    "MCP_ALLOWED_HOSTS",
+    default=[],
+    validate_hosts=True,
+)
+MCP_SECRETS_DIR: str = env("MCP_SECRETS_DIR", default="/run/secrets/mcp")
+MCP_CREDENTIALS_ENCRYPTION_KEY: str = env("MCP_CREDENTIALS_ENCRYPTION_KEY", default="")
+MCP_ALLOWED_ENV_VARS: list[str] = _load_mcp_list_env(
+    "MCP_ALLOWED_ENV_VARS",
+    default=[],
+    validate_hosts=False,
+)
+MCP_APPROVAL_TTL_SECONDS: int = env.int("MCP_APPROVAL_TTL_SECONDS", default=900)
 
 # ---------------------------------------------------------------------------
 # Cross-Origin Resource Sharing (CORS) Configuration

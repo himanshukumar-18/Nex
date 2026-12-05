@@ -43,6 +43,10 @@ psycopg[binary,pool]==3.2.6
 # PostgreSQL vector extension integration for semantic retrieval & embeddings
 pgvector==0.3.6
 
+# Official Model Context Protocol (MCP) Python SDK (1.x line compatible with httpx 0.28 / pydantic 2.11)
+mcp==1.30.0
+jsonschema==4.23.0
+
 # Async helpers (pulled transitively by LangGraph; pin for reproducibility)
 anyio==4.9.0
 

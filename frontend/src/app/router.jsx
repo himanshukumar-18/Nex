@@ -9,6 +9,7 @@ import ProjectsPage from '@/pages/ProjectsPage';
 import RunsPage from '@/pages/RunsPage';
 import RunDetailPage from '@/pages/RunDetailPage';
 import ApprovalsPage from '@/pages/ApprovalsPage';
+import McpPage from '@/pages/McpPage';
 import HistoryPage from '@/pages/HistoryPage';
 import SettingsPage from '@/pages/SettingsPage';
 import NotFoundPage from '@/pages/NotFoundPage';
@@ -75,6 +76,10 @@ export const router = createBrowserRouter([
       {
         path: 'approvals',
         element: <ApprovalsPage />,
+      },
+      {
+        path: 'mcp',
+        element: <McpPage />,
       },
       {
         path: 'history',

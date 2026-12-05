@@ -97,10 +97,29 @@ services:
       GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY:-}
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
       GITHUB_APP_CALLBACK_URL: ${GITHUB_APP_CALLBACK_URL:-http://localhost:3000/settings}
+      # Step 16 — MCP Tool System (Backend governance, credentials, and approvals)
+      MCP_ENABLED: ${MCP_ENABLED:-true}
+      MCP_ALLOW_STDIO: ${MCP_ALLOW_STDIO:-false}
+      MCP_STDIO_ALLOWED_COMMANDS: '${MCP_STDIO_ALLOWED_COMMANDS:-["python","python3","uvx","npx","node"]}'
+      MCP_REQUIRE_HTTPS: ${MCP_REQUIRE_HTTPS:-true}
+      MCP_ALLOW_LOCALHOST: ${MCP_ALLOW_LOCALHOST:-false}
+      MCP_ALLOWED_HOSTS: '${MCP_ALLOWED_HOSTS:-[]}'
+      MCP_APPROVAL_TTL_SECONDS: ${MCP_APPROVAL_TTL_SECONDS:-900}
+      MCP_SECRETS_DIR: ${MCP_SECRETS_DIR:-/run/secrets/mcp}
+      MCP_CREDENTIALS_ENCRYPTION_KEY: ${MCP_CREDENTIALS_ENCRYPTION_KEY:-}
+      MCP_ALLOWED_ENV_VARS: '${MCP_ALLOWED_ENV_VARS:-[]}'
     volumes:
       - ./apps/backend:/app
       - ./secrets/firebase-service-account.json:/run/secrets/firebase-service-account.json:ro
       - ./secrets/github-app-private-key.pem:/run/secrets/github-app-private-key.pem:ro
+      - ./secrets/mcp:/run/secrets/mcp:ro
+    entrypoint: []
+    command:
+      - sh
+      - -c
+      - |
+        python manage.py migrate --noinput
+        exec gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 2 --timeout 30 --access-logfile - --error-logfile - --log-level info
     depends_on:
       postgres:
         condition: service_healthy
@@ -154,8 +173,28 @@ services:
       # Phase 3 — LangGraph checkpoint (same nex DB, langgraph_ table prefix)
       CHECKPOINT_DATABASE_URL: postgres://nex:${POSTGRES_PASSWORD:-change-me-postgres-password}@postgres:5432/nex
       CHECKPOINT_ENABLED: ${CHECKPOINT_ENABLED:-true}
+      # Step 16 — MCP Tool System (Agent Runtime host/client policy & adapters)
+      MCP_ENABLED: ${MCP_ENABLED:-true}
+      MCP_ALLOW_STDIO: ${MCP_ALLOW_STDIO:-false}
+      MCP_STDIO_ALLOWED_COMMANDS: '${MCP_STDIO_ALLOWED_COMMANDS:-["python","python3","uvx","npx","node"]}'
+      MCP_REQUIRE_HTTPS: ${MCP_REQUIRE_HTTPS:-true}
+      MCP_ALLOW_LOCALHOST: ${MCP_ALLOW_LOCALHOST:-false}
+      MCP_ALLOWED_HOSTS: '${MCP_ALLOWED_HOSTS:-[]}'
+      MCP_BROWSER_ALLOWED_DOMAINS: '${MCP_BROWSER_ALLOWED_DOMAINS:-[]}'
+      MCP_MAX_CONNECTIONS: ${MCP_MAX_CONNECTIONS:-16}
+      MCP_CONNECT_TIMEOUT_SECONDS: ${MCP_CONNECT_TIMEOUT_SECONDS:-10.0}
+      MCP_TOOL_TIMEOUT_SECONDS: ${MCP_TOOL_TIMEOUT_SECONDS:-30.0}
+      MCP_MAX_TOOL_CALLS_PER_RUN: ${MCP_MAX_TOOL_CALLS_PER_RUN:-15}
+      MCP_MAX_CONSECUTIVE_FAILURES: ${MCP_MAX_CONSECUTIVE_FAILURES:-3}
+      MCP_MAX_RESPONSE_BYTES: ${MCP_MAX_RESPONSE_BYTES:-65536}
+      MCP_MAX_SCHEMA_BYTES: ${MCP_MAX_SCHEMA_BYTES:-32768}
+      NEX_WORKSPACE_ROOT: ${NEX_WORKSPACE_ROOT:-/workspaces}
+      # Optional built-in adapters remain disabled (unset) until dedicated least-privilege infrastructure is configured:
+      # MCP_DATABASE_READONLY_URL: ${MCP_DATABASE_READONLY_URL}
+      # MCP_DOCKER_PROXY_URL: ${MCP_DOCKER_PROXY_URL}
     volumes:
       - ./apps/agent-runtime:/app
+      - ./workspaces:/workspaces:ro
     depends_on:
       backend:
         condition: service_healthy

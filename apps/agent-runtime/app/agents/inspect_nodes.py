@@ -222,6 +222,23 @@ class CollectContextNode(BaseNode):
                     }
 
         metadata["context"] = context
+
+        # Step 16: Optional authorized MCP inspection evidence enrichment
+        from app.tools.mcp_bridge import collect_mcp_inspection_evidence
+
+        mcp_patch = await collect_mcp_inspection_evidence(
+            {
+                **state,
+                "metadata": metadata,
+            }
+        )
+        if mcp_patch:
+            return {
+                "metadata": mcp_patch.get("metadata", metadata),
+                "mcp_tool_calls": mcp_patch.get("mcp_tool_calls", state.get("mcp_tool_calls", [])),
+                "mcp_tool_results": mcp_patch.get("mcp_tool_results", state.get("mcp_tool_results", [])),
+            }
+
         return {"metadata": metadata}
 
 

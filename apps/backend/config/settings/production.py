@@ -40,7 +40,10 @@ intentionally False). The redirect is the responsibility of the upstream proxy:
 See infrastructure/nginx/README.md for the TLS deployment checklist.
 """
 
+import base64 as _base64
 import sys
+
+from cryptography.fernet import Fernet as _Fernet
 
 from .base import *  # noqa: F401, F403
 from .base import env
@@ -157,6 +160,36 @@ if _pg_password and DATABASES["default"].get("PASSWORD"):
         print(  # noqa: T201
             "FATAL: DATABASE_URL password and POSTGRES_PASSWORD disagree. "
             "Ensure database credentials are consistent across environment settings.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+# ---------------------------------------------------------------------------
+# Validate MCP credential encryption key in production (no SECRET_KEY fallback)
+# ---------------------------------------------------------------------------
+from .base import MCP_CREDENTIALS_ENCRYPTION_KEY as _mcp_encryption_key  # noqa: E402
+from .base import MCP_ENABLED as _mcp_enabled  # noqa: E402
+
+if _mcp_enabled:
+    _clean_mcp_key = (_mcp_encryption_key or "").strip()
+    if not _clean_mcp_key or _clean_mcp_key.lower() in _insecure_defaults:
+        print(  # noqa: T201
+            "FATAL: MCP_CREDENTIALS_ENCRYPTION_KEY is missing or insecure "
+            "in production. Provide a dedicated 32-byte URL-safe base64 Fernet "
+            "key (no DJANGO_SECRET_KEY fallback is allowed).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    try:
+        _decoded_mcp_key = _base64.urlsafe_b64decode(_clean_mcp_key.encode("ascii"))
+        _canonical_mcp_key = _base64.urlsafe_b64encode(_decoded_mcp_key).decode("ascii")
+        if len(_decoded_mcp_key) != 32 or _canonical_mcp_key != _clean_mcp_key:
+            raise ValueError("Invalid Fernet key length or encoding.")
+        _Fernet(_clean_mcp_key.encode("ascii"))
+    except Exception:
+        print(  # noqa: T201
+            "FATAL: MCP_CREDENTIALS_ENCRYPTION_KEY is invalid in production. "
+            "Must be a canonical 32-byte URL-safe base64 Fernet key.",
             file=sys.stderr,
         )
         sys.exit(1)
