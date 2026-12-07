@@ -15,6 +15,11 @@
 # │    INTERNAL_SERVICE_SECRET        32+ char random secret                   │
 # │    RATE_LIMIT_HMAC_SECRET         32+ char random secret                   │
 # │    MCP_CREDENTIALS_ENCRYPTION_KEY 32-byte URL-safe base64 Fernet key       │
+# │    SANDBOX_PYTHON_IMAGE           Digest-pinned python sandbox image       │
+# │    SANDBOX_NODE_IMAGE             Digest-pinned node sandbox image         │
+# │    (If using remote SANDBOX_DOCKER_HOST=tcp://...:2376, populate           │
+# │     ./secrets/sandbox_tls/{ca,cert,key}.pem readable by UID 1001; note     │
+# │     remote daemon volume staging remains an open blocker per HIGH-03)      │
 # │                                                                          │
 # │  2. Configure TLS termination before accepting public traffic.            │
 # │     See infrastructure/nginx/README.md for the TLS deployment checklist. │
@@ -275,6 +280,8 @@ services:
       # Step 17 — Code Sandbox Client
       SANDBOX_ENABLED: ${SANDBOX_ENABLED:-true}
       SANDBOX_CONTROLLER_URL: http://sandbox-controller:8002
+      SANDBOX_MAX_CONCURRENT_PER_USER: ${SANDBOX_MAX_CONCURRENT_PER_USER:-4}
+      SANDBOX_MAX_CONCURRENT_GLOBAL: ${SANDBOX_MAX_CONCURRENT_GLOBAL:-16}
       SANDBOX_DEFAULT_TIMEOUT_SECONDS: ${SANDBOX_DEFAULT_TIMEOUT_SECONDS:-60}
       SANDBOX_MAX_TIMEOUT_SECONDS: ${SANDBOX_MAX_TIMEOUT_SECONDS:-300}
       SANDBOX_DEFAULT_MEMORY_MB: ${SANDBOX_DEFAULT_MEMORY_MB:-512}
@@ -314,11 +321,14 @@ services:
           memory: 128m
 
   # ──────────────────────────────────────────────────────────────────────────
-  # Isolated Sandbox Controller (Step 17 — Production Hardened)
+  # Isolated Sandbox Controller (Step 17 / 17.2 — Production Hardened)
   #
   # Dedicated Docker boundary service on internal network ONLY.
   # Never exposed via Nginx, public network, or host ports.
-  # Connect to an isolated/rootless Docker daemon over SANDBOX_DOCKER_HOST in prod.
+  # Runs unprivileged (UID 1001 by default, matching Dockerfile USER nex).
+  # Connect either to a single-host rootless Docker socket (SANDBOX_HOST_DOCKER_SOCKET)
+  # or a TLS-protected Docker Engine via SANDBOX_DOCKER_HOST + mTLS certs in
+  # /run/secrets/sandbox_tls (note HIGH-03: remote daemon volume staging limitation).
   # ──────────────────────────────────────────────────────────────────────────
   sandbox-controller:
     build:
@@ -327,24 +337,29 @@ services:
     image: nex-sandbox-controller:prod
     container_name: nex-sandbox-controller-prod
     restart: always
+    user: "${SANDBOX_CONTROLLER_UID_GID:-1001:1001}"
     environment:
       APP_ENV: production
       APP_DEBUG: "false"
       INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:?INTERNAL_SERVICE_SECRET is required}
       INTERNAL_SERVICE_SECRET_FALLBACK: ${INTERNAL_SERVICE_SECRET_FALLBACK:-}
       SANDBOX_ENABLED: ${SANDBOX_ENABLED:-true}
-      SANDBOX_DOCKER_SOCKET: /var/run/docker.sock
+      SANDBOX_DOCKER_SOCKET: ${SANDBOX_DOCKER_SOCKET:-/var/run/docker.sock}
       SANDBOX_DOCKER_HOST: ${SANDBOX_DOCKER_HOST:-}
       SANDBOX_DOCKER_TLS_VERIFY: ${SANDBOX_DOCKER_TLS_VERIFY:-true}
+      SANDBOX_DOCKER_TLS_CA_CERT: ${SANDBOX_DOCKER_TLS_CA_CERT:-/run/secrets/sandbox_tls/ca.pem}
+      SANDBOX_DOCKER_TLS_CLIENT_CERT: ${SANDBOX_DOCKER_TLS_CLIENT_CERT:-/run/secrets/sandbox_tls/cert.pem}
+      SANDBOX_DOCKER_TLS_CLIENT_KEY: ${SANDBOX_DOCKER_TLS_CLIENT_KEY:-/run/secrets/sandbox_tls/key.pem}
       SANDBOX_WORKSPACE_ROOT: ${NEX_WORKSPACE_ROOT:-/workspaces}
       SANDBOX_STAGING_DIR: /sandbox-staging
       SANDBOX_STAGING_VOLUME: nex_sandbox_staging_prod
-      SANDBOX_PYTHON_IMAGE: ${SANDBOX_PYTHON_IMAGE:-nex-sandbox-python:dev}
-      SANDBOX_NODE_IMAGE: ${SANDBOX_NODE_IMAGE:-nex-sandbox-node:dev}
-      SANDBOX_REQUIRE_IMAGE_DIGEST: ${SANDBOX_REQUIRE_IMAGE_DIGEST:-false}
+      SANDBOX_PYTHON_IMAGE: ${SANDBOX_PYTHON_IMAGE:?SANDBOX_PYTHON_IMAGE with @sha256 digest is required in production}
+      SANDBOX_NODE_IMAGE: ${SANDBOX_NODE_IMAGE:?SANDBOX_NODE_IMAGE with @sha256 digest is required in production}
+      SANDBOX_IMAGE_ALLOWLIST_JSON: ${SANDBOX_IMAGE_ALLOWLIST_JSON:-}
+      SANDBOX_REQUIRE_IMAGE_DIGEST: ${SANDBOX_REQUIRE_IMAGE_DIGEST:-true}
       SANDBOX_REQUIRE_SECCOMP: ${SANDBOX_REQUIRE_SECCOMP:-true}
-      SANDBOX_REQUIRE_APPARMOR: ${SANDBOX_REQUIRE_APPARMOR:-false}
-      SANDBOX_REQUIRE_ROOTLESS: ${SANDBOX_REQUIRE_ROOTLESS:-false}
+      SANDBOX_REQUIRE_APPARMOR: ${SANDBOX_REQUIRE_APPARMOR:-true}
+      SANDBOX_REQUIRE_ROOTLESS: ${SANDBOX_REQUIRE_ROOTLESS:-true}
       SANDBOX_ALLOW_NETWORK_EGRESS: "false"
       SANDBOX_DEFAULT_TIMEOUT_SECONDS: ${SANDBOX_DEFAULT_TIMEOUT_SECONDS:-60}
       SANDBOX_MAX_TIMEOUT_SECONDS: ${SANDBOX_MAX_TIMEOUT_SECONDS:-300}
@@ -354,11 +369,18 @@ services:
       SANDBOX_MAX_CPU_CORES: ${SANDBOX_MAX_CPU_CORES:-2.0}
       SANDBOX_DEFAULT_PIDS_LIMIT: ${SANDBOX_DEFAULT_PIDS_LIMIT:-64}
       SANDBOX_MAX_PIDS_LIMIT: ${SANDBOX_MAX_PIDS_LIMIT:-128}
+      SANDBOX_MAX_CONCURRENT_PER_USER: ${SANDBOX_MAX_CONCURRENT_PER_USER:-4}
+      SANDBOX_MAX_CONCURRENT_EXECUTIONS: ${SANDBOX_MAX_CONCURRENT_EXECUTIONS:-8}
+      SANDBOX_MAX_OUTPUT_BYTES: ${SANDBOX_MAX_OUTPUT_BYTES:-65536}
+      SANDBOX_MAX_TOTAL_OUTPUT_BYTES: ${SANDBOX_MAX_TOTAL_OUTPUT_BYTES:-131072}
+      SANDBOX_BACKEND_URL: http://backend:8000
+      SANDBOX_AGENT_RUNTIME_URL: http://agent-runtime:8001
       SANDBOX_ENV_ALLOWLIST: '${SANDBOX_ENV_ALLOWLIST:-[]}'
     volumes:
       - ${NEX_HOST_WORKSPACE_DIR:-./workspaces}:/workspaces:ro
       - sandbox_staging_prod:/sandbox-staging
-      - /var/run/docker.sock:/var/run/docker.sock
+      - ${SANDBOX_TLS_DIR:-./secrets/sandbox_tls}:/run/secrets/sandbox_tls:ro
+      - ${SANDBOX_HOST_DOCKER_SOCKET:-/run/user/1001/docker.sock}:/var/run/docker.sock
     networks:
       - internal
     healthcheck:

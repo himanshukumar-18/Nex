@@ -162,3 +162,100 @@ class SandboxBackendSecurityTests(APITestCase):
             res_a = self.client.post(f"/api/v1/sandbox/executions/{exec_id}/cancel/")
         self.assertEqual(res_a.status_code, status.HTTP_202_ACCEPTED)
         mock_cancel.assert_called_once()
+
+    def test_internal_lifecycle_rejects_regression_dedupes_audit_and_supports_detail_get(self) -> None:
+        exec_id = f"sbx-{uuid.uuid4().hex[:12]}"
+        with override_settings(INTERNAL_SERVICE_SECRET="nex-internal-dev-key-change-in-production"):
+            # 1. Start running -> records exactly 1 SANDBOX_EXECUTION_STARTED
+            r1 = self.client.post(
+                "/api/v1/internal/sandbox/executions/",
+                {
+                    "execution_id": exec_id,
+                    "user_id": str(self.user_a.id),
+                    "repository_id": str(self.repo_a.id),
+                    "status": "running",
+                    "cleanup_status": "pending",
+                },
+                format="json",
+                **self.internal_headers,
+            )
+            self.assertEqual(r1.status_code, status.HTTP_201_CREATED)
+
+            # 2. Idempotent repeated running post does not emit duplicate STARTED audit event
+            r1_dup = self.client.post(
+                "/api/v1/internal/sandbox/executions/",
+                {
+                    "execution_id": exec_id,
+                    "user_id": str(self.user_a.id),
+                    "repository_id": str(self.repo_a.id),
+                    "status": "running",
+                    "cleanup_status": "pending",
+                },
+                format="json",
+                **self.internal_headers,
+            )
+            self.assertEqual(r1_dup.status_code, status.HTTP_200_OK)
+            started_count = SecurityAuditEvent.objects.filter(
+                event_type=SecurityAuditEvent.EventType.SANDBOX_EXECUTION_STARTED,
+                metadata__execution_id=exec_id,
+            ).count()
+            self.assertEqual(started_count, 1)
+
+            # 3. Invalid backward transition running -> queued returns 409 CONFLICT
+            r_bad = self.client.post(
+                "/api/v1/internal/sandbox/executions/",
+                {
+                    "execution_id": exec_id,
+                    "user_id": str(self.user_a.id),
+                    "repository_id": str(self.repo_a.id),
+                    "status": "queued",
+                },
+                format="json",
+                **self.internal_headers,
+            )
+            self.assertEqual(r_bad.status_code, status.HTTP_409_CONFLICT)
+
+            # 4. Terminal transition succeeded with pending cleanup, then finalized cleanup_status
+            r_done = self.client.post(
+                "/api/v1/internal/sandbox/executions/",
+                {
+                    "execution_id": exec_id,
+                    "user_id": str(self.user_a.id),
+                    "repository_id": str(self.repo_a.id),
+                    "status": "succeeded",
+                    "cleanup_status": "pending",
+                    "truncated_stdout": True,
+                },
+                format="json",
+                **self.internal_headers,
+            )
+            self.assertEqual(r_done.status_code, status.HTTP_200_OK)
+
+            # Delayed stale running callback cannot overwrite terminal status; only cleanup advances
+            self.client.post(
+                "/api/v1/internal/sandbox/executions/",
+                {
+                    "execution_id": exec_id,
+                    "user_id": str(self.user_a.id),
+                    "repository_id": str(self.repo_a.id),
+                    "status": "running",
+                    "cleanup_status": "cleaned",
+                },
+                format="json",
+                **self.internal_headers,
+            )
+            obj = SandboxExecution.objects.get(execution_id=exec_id)
+            self.assertEqual(obj.status, SandboxExecution.Status.SUCCEEDED)
+            self.assertEqual(obj.cleanup_status, SandboxExecution.CleanupStatus.CLEANED)
+
+            # 5. Internal detail endpoint requires auth and returns state
+            unauth = self.client.get(f"/api/v1/internal/sandbox/executions/{exec_id}/")
+            self.assertIn(unauth.status_code, (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN))
+
+            detail = self.client.get(
+                f"/api/v1/internal/sandbox/executions/{exec_id}/",
+                **self.internal_headers,
+            )
+            self.assertEqual(detail.status_code, status.HTTP_200_OK)
+            self.assertEqual(detail.data["status"], "succeeded")
+            self.assertEqual(detail.data["cleanup_status"], "cleaned")

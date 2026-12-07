@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+from pathlib import Path
+
 import pytest
 from app.core.config import Settings
 from app.engine.contracts import CommandProfile, RuntimeProfile, SandboxExecutionRequest
+from app.engine.docker_client import DockerEngineClient
 from app.engine.policy import (
+    NAMESPACE_CLONE_MASK,
     SANDBOX_GID,
     SANDBOX_UID,
     SandboxPolicyError,
@@ -13,7 +19,9 @@ from app.engine.policy import (
     build_command_argv,
     build_container_spec,
     build_sanitized_env,
+    load_compact_seccomp_profile,
     resolve_allowed_image,
+    validate_seccomp_profile,
 )
 from app.main import create_app
 from fastapi.testclient import TestClient
@@ -205,3 +213,210 @@ def test_internal_auth_middleware_blocks_unauthenticated_calls() -> None:
         },
     )
     assert res_wrong.status_code == 403
+
+
+def test_seccomp_profile_blocks_clone3_and_filters_clone_namespaces() -> None:
+    profile = json.loads(load_compact_seccomp_profile())
+    assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
+
+    allowed_unconditional: set[str] = set()
+    clone_rules = []
+    clone3_rules = []
+    for rule in profile["syscalls"]:
+        action = rule.get("action")
+        names = rule.get("names", [])
+        if action == "SCMP_ACT_ALLOW" and not rule.get("args"):
+            allowed_unconditional.update(names)
+        if "clone" in names:
+            clone_rules.append(rule)
+        if "clone3" in names:
+            clone3_rules.append(rule)
+
+    for forbidden in ("clone", "clone3", "unshare", "setns"):
+        assert forbidden not in allowed_unconditional
+
+    assert len(clone_rules) == 1
+    assert clone_rules[0]["action"] == "SCMP_ACT_ALLOW"
+    assert clone_rules[0]["args"] == [
+        {
+            "index": 0,
+            "value": NAMESPACE_CLONE_MASK,
+            "valueTwo": 0,
+            "op": "SCMP_CMP_MASKED_EQ",
+        }
+    ]
+    assert len(clone3_rules) == 1
+    assert clone3_rules[0]["action"] == "SCMP_ACT_ERRNO"
+
+
+@pytest.mark.parametrize(
+    "bad_rule",
+    [
+        {"names": ["clone3"], "action": "SCMP_ACT_ALLOW"},
+        {"names": ["clone"], "action": "SCMP_ACT_ALLOW"},
+        {"names": ["unshare"], "action": "SCMP_ACT_ALLOW"},
+        {"names": ["setns"], "action": "SCMP_ACT_ALLOW"},
+    ],
+)
+def test_validate_seccomp_profile_fails_closed_on_unsafe_rules(bad_rule: dict) -> None:
+    with pytest.raises(SandboxPolicyError):
+        validate_seccomp_profile(
+            {
+                "defaultAction": "SCMP_ACT_ERRNO",
+                "syscalls": [bad_rule],
+            }
+        )
+
+
+def test_production_settings_fail_closed_on_insecure_defaults() -> None:
+    digest = "a" * 64
+    py_pinned = f"ghcr.io/nex/sandbox-python@sha256:{digest}"
+    node_pinned = f"ghcr.io/nex/sandbox-node@sha256:{digest}"
+
+    # Must require digest pinning in production
+    with pytest.raises(ValidationError):
+        Settings(
+            app_env="production",
+            internal_service_key="strong-prod-key-not-default",
+            sandbox_require_image_digest=False,
+            sandbox_python_image=py_pinned,
+            sandbox_node_image=node_pinned,
+        )
+
+    # Must require seccomp in production
+    with pytest.raises(ValidationError):
+        Settings(
+            app_env="production",
+            internal_service_key="strong-prod-key-not-default",
+            sandbox_require_image_digest=True,
+            sandbox_require_seccomp=False,
+            sandbox_python_image=py_pinned,
+            sandbox_node_image=node_pinned,
+        )
+
+    # Must reject :dev mutable image tags in production
+    with pytest.raises(ValidationError):
+        Settings(
+            app_env="production",
+            internal_service_key="strong-prod-key-not-default",
+            sandbox_require_image_digest=True,
+            sandbox_python_image=f"nex-sandbox-python:dev@sha256:{digest}",
+            sandbox_node_image=node_pinned,
+        )
+
+    # Must accept fully digest-pinned non-dev production config
+    prod = Settings(
+        app_env="production",
+        internal_service_key="strong-prod-key-not-default",
+        sandbox_require_image_digest=True,
+        sandbox_require_seccomp=True,
+        sandbox_python_image=py_pinned,
+        sandbox_node_image=node_pinned,
+    )
+    assert prod.resolved_image_allowlist()["python"] == py_pinned
+
+
+def test_remote_docker_host_requires_complete_mtls_and_valid_files(tmp_path: Path) -> None:
+    digest = "b" * 64
+    py_pinned = f"ghcr.io/nex/sandbox-python@sha256:{digest}"
+    node_pinned = f"ghcr.io/nex/sandbox-node@sha256:{digest}"
+
+    # Invalid scheme rejected
+    with pytest.raises(ValidationError):
+        Settings(
+            app_env="test",
+            internal_service_key="strong-test-key",
+            sandbox_docker_host="http://docker:2375",
+        )
+
+    # Missing client cert/key with TLS verify enabled fails closed
+    with pytest.raises(ValidationError):
+        Settings(
+            app_env="production",
+            internal_service_key="strong-prod-key-not-default",
+            sandbox_require_image_digest=True,
+            sandbox_python_image=py_pinned,
+            sandbox_node_image=node_pinned,
+            sandbox_docker_host="tcp://sandbox-docker:2376",
+            sandbox_docker_tls_verify=True,
+            sandbox_docker_tls_ca_cert="/run/secrets/sandbox_tls/ca.pem",
+        )
+
+    # Non-existent mTLS files fail closed in production
+    with pytest.raises(ValidationError):
+        Settings(
+            app_env="production",
+            internal_service_key="strong-prod-key-not-default",
+            sandbox_require_image_digest=True,
+            sandbox_python_image=py_pinned,
+            sandbox_node_image=node_pinned,
+            sandbox_docker_host="tcp://sandbox-docker:2376",
+            sandbox_docker_tls_verify=True,
+            sandbox_docker_tls_ca_cert=str(tmp_path / "missing-ca.pem"),
+            sandbox_docker_tls_client_cert=str(tmp_path / "missing-cert.pem"),
+            sandbox_docker_tls_client_key=str(tmp_path / "missing-key.pem"),
+        )
+
+    # Valid ephemeral certs allow constructing mTLS client cleanly
+    ca_key = tmp_path / "ca.key"
+    ca_cert = tmp_path / "ca.pem"
+    cli_key = tmp_path / "client.key"
+    cli_cert = tmp_path / "client.pem"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(ca_key),
+            "-out",
+            str(ca_cert),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=nex-test-ca",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(cli_key),
+            "-out",
+            str(cli_cert),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=nex-test-client",
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    prod_mtls = Settings(
+        app_env="production",
+        internal_service_key="strong-prod-key-not-default",
+        sandbox_require_image_digest=True,
+        sandbox_python_image=py_pinned,
+        sandbox_node_image=node_pinned,
+        sandbox_docker_host="tcp://sandbox-docker:2376",
+        sandbox_docker_tls_verify=True,
+        sandbox_docker_tls_ca_cert=str(ca_cert),
+        sandbox_docker_tls_client_cert=str(cli_cert),
+        sandbox_docker_tls_client_key=str(cli_key),
+    )
+    client = DockerEngineClient(prod_mtls)
+    assert client is not None
+    import asyncio
+
+    asyncio.run(client.close())

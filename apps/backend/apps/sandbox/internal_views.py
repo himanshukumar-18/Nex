@@ -12,6 +12,7 @@ from typing import Any
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.db import transaction
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from rest_framework import status
@@ -157,6 +158,61 @@ class InternalSandboxAuthorizeView(APIView):
         )
 
 
+_TERMINAL_SANDBOX_STATUSES: frozenset[str] = frozenset(
+    {
+        SandboxExecution.Status.SUCCEEDED,
+        SandboxExecution.Status.FAILED,
+        SandboxExecution.Status.TIMED_OUT,
+        SandboxExecution.Status.CANCELLED,
+    }
+)
+
+_VALID_SANDBOX_TRANSITIONS: dict[str, frozenset[str]] = {
+    SandboxExecution.Status.QUEUED: frozenset(
+        {
+            SandboxExecution.Status.QUEUED,
+            SandboxExecution.Status.CREATING,
+            SandboxExecution.Status.RUNNING,
+            SandboxExecution.Status.CANCELLING,
+            SandboxExecution.Status.SUCCEEDED,
+            SandboxExecution.Status.FAILED,
+            SandboxExecution.Status.TIMED_OUT,
+            SandboxExecution.Status.CANCELLED,
+        }
+    ),
+    SandboxExecution.Status.CREATING: frozenset(
+        {
+            SandboxExecution.Status.CREATING,
+            SandboxExecution.Status.RUNNING,
+            SandboxExecution.Status.CANCELLING,
+            SandboxExecution.Status.SUCCEEDED,
+            SandboxExecution.Status.FAILED,
+            SandboxExecution.Status.TIMED_OUT,
+            SandboxExecution.Status.CANCELLED,
+        }
+    ),
+    SandboxExecution.Status.RUNNING: frozenset(
+        {
+            SandboxExecution.Status.RUNNING,
+            SandboxExecution.Status.CANCELLING,
+            SandboxExecution.Status.SUCCEEDED,
+            SandboxExecution.Status.FAILED,
+            SandboxExecution.Status.TIMED_OUT,
+            SandboxExecution.Status.CANCELLED,
+        }
+    ),
+    SandboxExecution.Status.CANCELLING: frozenset(
+        {
+            SandboxExecution.Status.CANCELLING,
+            SandboxExecution.Status.SUCCEEDED,
+            SandboxExecution.Status.FAILED,
+            SandboxExecution.Status.TIMED_OUT,
+            SandboxExecution.Status.CANCELLED,
+        }
+    ),
+}
+
+
 class InternalSandboxExecutionRecordView(APIView):
     """Create or update persistent SandboxExecution records from FastAPI runtime."""
 
@@ -195,6 +251,21 @@ class InternalSandboxExecutionRecordView(APIView):
         if not isinstance(argv, list):
             argv = []
 
+        incoming_status = str(data.get("status", SandboxExecution.Status.QUEUED))[:32]
+        valid_status_values = {c[0] for c in SandboxExecution.Status.choices}
+        if incoming_status not in valid_status_values:
+            return Response(
+                {"error": f"Invalid sandbox execution status '{incoming_status}'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        incoming_cleanup = str(
+            data.get("cleanup_status", SandboxExecution.CleanupStatus.PENDING)
+        )[:32]
+        valid_cleanup_values = {c[0] for c in SandboxExecution.CleanupStatus.choices}
+        if incoming_cleanup not in valid_cleanup_values:
+            incoming_cleanup = SandboxExecution.CleanupStatus.PENDING
+
         defaults = {
             "user": user,
             "repository": repo,
@@ -205,8 +276,8 @@ class InternalSandboxExecutionRecordView(APIView):
             "image_ref": str(data.get("image_ref", ""))[:255],
             "workspace_mode": str(data.get("workspace_mode", SandboxExecution.WorkspaceMode.READ_ONLY))[:32],
             "network_mode": str(sec_profile.get("network_mode") or data.get("network_mode") or "none")[:64],
-            "status": str(data.get("status", SandboxExecution.Status.QUEUED))[:32],
-            "cleanup_status": str(data.get("cleanup_status", SandboxExecution.CleanupStatus.PENDING))[:32],
+            "status": incoming_status,
+            "cleanup_status": incoming_cleanup,
             "container_id_hash": str(data.get("container_id_hash", ""))[:64],
             "exit_code": data.get("exit_code"),
             "timed_out": bool(data.get("timed_out", False)),
@@ -230,19 +301,47 @@ class InternalSandboxExecutionRecordView(APIView):
             "cleaned_at": _parse_iso_dt(data.get("cleaned_at")),
         }
 
-        existing = SandboxExecution.objects.filter(execution_id=exec_id).first()
-        if existing is None:
-            obj = SandboxExecution.objects.create(execution_id=exec_id, **defaults)
-        else:
-            # Guard: an existing record cannot switch owner across users.
-            if existing.user_id != user.id:
-                return Response({"error": "Ownership mismatch."}, status=status.HTTP_403_FORBIDDEN)
-            for key, val in defaults.items():
-                if key == "user":
-                    continue
-                setattr(existing, key, val)
-            existing.save()
-            obj = existing
+        with transaction.atomic():
+            existing = SandboxExecution.objects.select_for_update().filter(execution_id=exec_id).first()
+            if existing is None:
+                prev_status = None
+                prev_cleanup = None
+                obj = SandboxExecution.objects.create(execution_id=exec_id, **defaults)
+            else:
+                # Guard: an existing record cannot switch owner across users.
+                if existing.user_id != user.id:
+                    return Response({"error": "Ownership mismatch."}, status=status.HTTP_403_FORBIDDEN)
+                prev_status = existing.status
+                prev_cleanup = existing.cleanup_status
+
+                if prev_status in _TERMINAL_SANDBOX_STATUSES:
+                    # Terminal execution status & output are immutable; only final cleanup status may advance.
+                    if (
+                        prev_cleanup != SandboxExecution.CleanupStatus.CLEANED
+                        and incoming_cleanup != SandboxExecution.CleanupStatus.PENDING
+                    ):
+                        existing.cleanup_status = incoming_cleanup
+                        existing.cleaned_at = defaults["cleaned_at"] or existing.cleaned_at
+                        existing.save(update_fields=["cleanup_status", "cleaned_at", "updated_at"])
+                    obj = existing
+                else:
+                    allowed_next = _VALID_SANDBOX_TRANSITIONS.get(prev_status, frozenset())
+                    if incoming_status not in allowed_next:
+                        return Response(
+                            {
+                                "error": "invalid_transition",
+                                "message": f"Cannot transition sandbox execution from '{prev_status}' to '{incoming_status}'.",
+                            },
+                            status=status.HTTP_409_CONFLICT,
+                        )
+                    for key, val in defaults.items():
+                        if key == "user":
+                            continue
+                        if key == "cleanup_status" and prev_cleanup == SandboxExecution.CleanupStatus.CLEANED and val == SandboxExecution.CleanupStatus.PENDING:
+                            continue
+                        setattr(existing, key, val)
+                    existing.save()
+                    obj = existing
 
         event_map = {
             SandboxExecution.Status.RUNNING: SecurityAuditEvent.EventType.SANDBOX_EXECUTION_STARTED,
@@ -251,7 +350,13 @@ class InternalSandboxExecutionRecordView(APIView):
             SandboxExecution.Status.TIMED_OUT: SecurityAuditEvent.EventType.SANDBOX_EXECUTION_TIMED_OUT,
             SandboxExecution.Status.CANCELLED: SecurityAuditEvent.EventType.SANDBOX_EXECUTION_CANCELLED,
         }
-        audit_type = event_map.get(obj.status)
+        status_changed = prev_status != obj.status
+        cleanup_failed_now = (
+            obj.cleanup_status == SandboxExecution.CleanupStatus.CLEANUP_FAILED
+            and prev_cleanup != SandboxExecution.CleanupStatus.CLEANUP_FAILED
+        )
+
+        audit_type = event_map.get(obj.status) if status_changed else None
         if audit_type:
             SecurityAuditEvent.record(
                 audit_type,
@@ -265,7 +370,7 @@ class InternalSandboxExecutionRecordView(APIView):
                     "cleanup_status": obj.cleanup_status,
                 },
             )
-        if obj.cleanup_status == SandboxExecution.CleanupStatus.CLEANUP_FAILED:
+        if cleanup_failed_now:
             SecurityAuditEvent.record(
                 SecurityAuditEvent.EventType.SANDBOX_CLEANUP_FAILED,
                 user=user,
@@ -275,6 +380,38 @@ class InternalSandboxExecutionRecordView(APIView):
             )
 
         return Response(
-            {"id": str(obj.id), "execution_id": obj.execution_id, "status": obj.status},
+            {
+                "id": str(obj.id),
+                "execution_id": obj.execution_id,
+                "status": obj.status,
+                "cleanup_status": obj.cleanup_status,
+            },
             status=status.HTTP_200_OK if existing else status.HTTP_201_CREATED,
+        )
+
+
+class InternalSandboxExecutionDetailView(APIView):
+    """Read authoritative persisted SandboxExecution state for controller restart recovery."""
+
+    authentication_classes = []
+    permission_classes = [HasInternalServiceKey]
+
+    def get(self, request: Request, execution_id: str) -> Response:
+        obj = SandboxExecution.objects.filter(execution_id=execution_id.strip()).first()
+        if obj is None:
+            return Response(
+                {"error": "not_found", "message": "Sandbox execution record not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        return Response(
+            {
+                "id": str(obj.id),
+                "execution_id": obj.execution_id,
+                "status": obj.status,
+                "cleanup_status": obj.cleanup_status,
+                "is_active": obj.is_active,
+                "completed_at": obj.completed_at.isoformat() if obj.completed_at else None,
+                "cleaned_at": obj.cleaned_at.isoformat() if obj.cleaned_at else None,
+            },
+            status=status.HTTP_200_OK,
         )

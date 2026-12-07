@@ -146,7 +146,7 @@ class ExecuteInSandboxNode(BaseNode):
         metadata = dict(state.get("metadata", {}))
         cfg = dict(metadata.get("config") or {})
         plan = dict(metadata.get("sandbox_plan") or {})
-        user_id = str(cfg.get("_nex_user_id") or "").strip()
+        user_id = str(state.get("user_id") or "").strip()
         repo_id = str(state.get("repository_id") or "").strip()
         run_id = str(state.get("run_id") or "").strip()
 
@@ -217,6 +217,11 @@ class SummarizeTestResultsNode(BaseNode):
             "duration_ms": outcome.get("duration_ms"),
             "staged_files": outcome.get("staged_files", 0),
             "skipped_files": outcome.get("skipped_files", 0),
+            "stdout_bytes": outcome.get("stdout_bytes", 0),
+            "stderr_bytes": outcome.get("stderr_bytes", 0),
+            "truncated_stdout": bool(outcome.get("truncated_stdout", False)),
+            "truncated_stderr": bool(outcome.get("truncated_stderr", False)),
+            "log_stream_error": outcome.get("log_stream_error", ""),
             "security_profile": outcome.get("security_profile", {}),
             "stdout_excerpt": (
                 f"<untrusted_sandbox_output stream=\"stdout\">\n{outcome.get('stdout_excerpt', '')}\n</untrusted_sandbox_output>"

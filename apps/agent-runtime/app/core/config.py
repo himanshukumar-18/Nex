@@ -225,6 +225,10 @@ class Settings(BaseSettings):
     # ---------------------------------------------------------------------------
     sandbox_enabled: bool = True
     sandbox_controller_url: str = "http://sandbox-controller:8002"
+    sandbox_max_concurrent_per_user: int = 4
+    sandbox_max_concurrent_global: int = 16
+    sandbox_slot_lease_ttl_seconds: int = 90
+    sandbox_slot_renew_interval_seconds: float = 10.0
     sandbox_default_timeout_seconds: int = 60
     sandbox_max_timeout_seconds: int = 300
     sandbox_default_memory_mb: int = 512

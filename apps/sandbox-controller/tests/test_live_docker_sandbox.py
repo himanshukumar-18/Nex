@@ -106,6 +106,40 @@ def test_seccomp_blocks_unshare():
     rc = libc.unshare(0x20000000)
     assert rc == -1
 
+def test_seccomp_blocks_clone_namespaces_and_clone3_while_allowing_threads():
+    import platform
+    import threading
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    arch = platform.machine()
+    nr = {
+        "x86_64": {"clone": 56, "clone3": 435},
+        "aarch64": {"clone": 220, "clone3": 435},
+    }[arch]
+
+    ctypes.set_errno(0)
+    rc_clone3 = libc.syscall(nr["clone3"], 0, 88)
+    assert rc_clone3 == -1
+
+    for ns_flag in (
+        os.CLONE_NEWNS,
+        os.CLONE_NEWCGROUP,
+        os.CLONE_NEWUTS,
+        os.CLONE_NEWIPC,
+        os.CLONE_NEWUSER,
+        os.CLONE_NEWPID,
+        os.CLONE_NEWNET,
+    ):
+        ctypes.set_errno(0)
+        rc_clone = libc.syscall(nr["clone"], ns_flag | 17, 0, 0, 0, 0)
+        assert rc_clone == -1, f"clone should block flag {hex(ns_flag)}"
+
+    thread_results = []
+    t = threading.Thread(target=lambda: thread_results.append("ok"))
+    t.start()
+    t.join(timeout=5)
+    assert thread_results == ["ok"]
+
 def test_pids_limit_contains_fork_attempts():
     # Attempt to spawn more processes than PidsLimit=16 allows; must fail safely without crashing host
     children = []

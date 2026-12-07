@@ -91,11 +91,17 @@ class Settings(BaseSettings):
     sandbox_max_pids_limit: int = Field(default=128)
     sandbox_tmpfs_size_mb: int = Field(default=64)
     sandbox_max_output_bytes: int = Field(default=65536)
+    sandbox_max_total_output_bytes: int = Field(default=131072)
+    sandbox_log_stream_read_cap_bytes: int = Field(default=4 * 1024 * 1024)
+    sandbox_log_flush_timeout_seconds: float = Field(default=5.0)
     sandbox_max_workspace_files: int = Field(default=5000)
     sandbox_max_workspace_bytes: int = Field(default=50 * 1024 * 1024)
     sandbox_max_file_bytes: int = Field(default=5 * 1024 * 1024)
+    sandbox_max_concurrent_per_user: int = Field(default=4)
     sandbox_max_concurrent_executions: int = Field(default=8)
     sandbox_orphan_max_age_seconds: int = Field(default=900)
+    sandbox_backend_url: str | None = Field(default=None)
+    sandbox_agent_runtime_url: str | None = Field(default=None)
 
     # Explicitly allowlisted host environment variable names forwarded into
     # containers. MUST default to empty and NEVER includes secrets.
@@ -109,9 +115,17 @@ class Settings(BaseSettings):
             raise ValueError("app_env must be development, production, or test.")
         return val
 
-    @field_validator("sandbox_docker_host", mode="before")
+    @field_validator(
+        "sandbox_docker_host",
+        "sandbox_docker_tls_ca_cert",
+        "sandbox_docker_tls_client_cert",
+        "sandbox_docker_tls_client_key",
+        "sandbox_backend_url",
+        "sandbox_agent_runtime_url",
+        mode="before",
+    )
     @classmethod
-    def normalize_empty_host(cls, v: Any) -> str | None:
+    def normalize_empty_optional_str(cls, v: Any) -> str | None:
         if v is None:
             return None
         s = str(v).strip()
@@ -145,6 +159,9 @@ class Settings(BaseSettings):
         "sandbox_max_pids_limit",
         "sandbox_tmpfs_size_mb",
         "sandbox_max_output_bytes",
+        "sandbox_max_total_output_bytes",
+        "sandbox_log_stream_read_cap_bytes",
+        "sandbox_max_concurrent_per_user",
         "sandbox_max_concurrent_executions",
     )
     @classmethod
@@ -163,19 +180,63 @@ class Settings(BaseSettings):
             raise ValueError("Invalid sandbox CPU limits.")
         if self.sandbox_default_pids_limit > self.sandbox_max_pids_limit:
             raise ValueError("sandbox_default_pids_limit exceeds sandbox_max_pids_limit.")
+        if self.sandbox_max_total_output_bytes < self.sandbox_max_output_bytes:
+            raise ValueError("sandbox_max_total_output_bytes must be >= sandbox_max_output_bytes.")
+        if self.sandbox_max_concurrent_per_user > self.sandbox_max_concurrent_executions:
+            raise ValueError("sandbox_max_concurrent_per_user exceeds sandbox_max_concurrent_executions.")
+        if self.sandbox_log_flush_timeout_seconds <= 0:
+            raise ValueError("sandbox_log_flush_timeout_seconds must be strictly positive.")
+
+        if self.sandbox_docker_host and not self.sandbox_docker_host.startswith(("unix://", "tcp://", "https://")):
+            raise ValueError(
+                "SANDBOX_DOCKER_HOST must use 'unix://', 'tcp://', or 'https://' scheme."
+            )
+
+        is_remote_tcp = bool(
+            self.sandbox_docker_host and self.sandbox_docker_host.startswith(("tcp://", "https://"))
+        )
+        if is_remote_tcp and self.sandbox_docker_tls_verify:
+            missing_tls = [
+                env_name
+                for env_name, val in (
+                    ("SANDBOX_DOCKER_TLS_CA_CERT", self.sandbox_docker_tls_ca_cert),
+                    ("SANDBOX_DOCKER_TLS_CLIENT_CERT", self.sandbox_docker_tls_client_cert),
+                    ("SANDBOX_DOCKER_TLS_CLIENT_KEY", self.sandbox_docker_tls_client_key),
+                )
+                if not val
+            ]
+            if missing_tls:
+                raise ValueError(
+                    "Mutual TLS (SANDBOX_DOCKER_TLS_VERIFY=true) for remote Docker hosts requires: "
+                    + ", ".join(missing_tls)
+                )
 
         if self.app_env == "production":
+            if self.app_debug:
+                raise ValueError("Production sandbox controller must not enable APP_DEBUG.")
             key = self.internal_service_key.get_secret_value().strip()
             if not key or key.startswith(("nex-internal-dev", "change-me-internal")) or "change-in-prod" in key.lower():
                 raise ValueError("Production requires a non-default INTERNAL_SERVICE_SECRET.")
-            if self.sandbox_docker_host and not self.sandbox_docker_host.startswith("unix://") and not self.sandbox_docker_tls_verify:
+            if not self.sandbox_require_seccomp:
+                raise ValueError("Production requires SANDBOX_REQUIRE_SECCOMP=true.")
+            if not self.sandbox_require_image_digest:
+                raise ValueError("Production requires SANDBOX_REQUIRE_IMAGE_DIGEST=true.")
+            if is_remote_tcp and not self.sandbox_docker_tls_verify:
                 raise ValueError("Production TCP Docker hosts must enforce TLS verification.")
-            if self.sandbox_require_image_digest:
-                for profile, ref in self.resolved_image_allowlist().items():
-                    if not _SHA256_DIGEST_RE.search(ref):
+            if is_remote_tcp and self.sandbox_docker_tls_verify:
+                from pathlib import Path
+
+                for env_name, val in (
+                    ("SANDBOX_DOCKER_TLS_CA_CERT", self.sandbox_docker_tls_ca_cert),
+                    ("SANDBOX_DOCKER_TLS_CLIENT_CERT", self.sandbox_docker_tls_client_cert),
+                    ("SANDBOX_DOCKER_TLS_CLIENT_KEY", self.sandbox_docker_tls_client_key),
+                ):
+                    p = Path(str(val))
+                    if not p.is_file() or not os.access(p, os.R_OK):
                         raise ValueError(
-                            f"Production digest policy requires '@sha256:...' pin for sandbox profile '{profile}', got '{ref}'."
+                            f"Production mTLS path for {env_name} must exist as a readable file: {p}"
                         )
+            self.resolved_image_allowlist()
 
         return self
 
@@ -197,6 +258,12 @@ class Settings(BaseSettings):
         for profile, ref in allowlist.items():
             if ref.endswith(":latest"):
                 raise ValueError(f"Mutable ':latest' tag is forbidden for sandbox profile '{profile}'.")
+            if self.app_env == "production":
+                tag_part = ref.split("@", 1)[0].rsplit("/", 1)[-1]
+                if tag_part.endswith((":dev", "-dev")) or (":" not in tag_part and "@" not in ref):
+                    raise ValueError(
+                        f"Mutable or unpinned development image '{ref}' is forbidden in production for profile '{profile}'."
+                    )
             if self.sandbox_require_image_digest and not _SHA256_DIGEST_RE.search(ref):
                 raise ValueError(f"Pinned sha256 digest required for sandbox profile '{profile}'.")
         return allowlist

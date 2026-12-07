@@ -92,8 +92,16 @@ class LangGraphWorkflow(BaseWorkflow):
     def _make_initial_state(self, ctx: WorkflowContext) -> AgentState:
         """Map WorkflowContext fields into the initial AgentState for graph entry."""
         raw_cfg = dict(ctx.config) if isinstance(ctx.config, dict) else {}
-        resolved_user_id = ctx.user_id or (
-            str(raw_cfg.pop("_nex_user_id")) if raw_cfg.get("_nex_user_id") else None
+        fallback_uid = raw_cfg.pop("_nex_user_id", None)
+        cleaned_cfg = {
+            k: v
+            for k, v in raw_cfg.items()
+            if not (isinstance(k, str) and (k.startswith("_nex_") or k == "user_id"))
+        }
+        resolved_user_id = (
+            str(ctx.user_id).strip()
+            if ctx.user_id is not None and str(ctx.user_id).strip()
+            else (str(fallback_uid).strip() if fallback_uid else None)
         )
         return make_initial_state(
             run_id=ctx.run_id,
@@ -107,7 +115,7 @@ class LangGraphWorkflow(BaseWorkflow):
             metadata={
                 "correlation_id": ctx.correlation_id,
                 "attempt_id": ctx.attempt_id,
-                "config": raw_cfg,
+                "config": cleaned_cfg,
             },
         )
 

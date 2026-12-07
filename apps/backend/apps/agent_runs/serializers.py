@@ -232,8 +232,16 @@ class AgentRunCreateSerializer(serializers.Serializer):
         return value
 
     def validate_config(self, value: dict) -> dict:
-        """Reject config payloads that are excessively large."""
+        """Reject reserved internal keys and excessively large config payloads."""
         import json
+
+        reserved_keys = [
+            k for k in value if isinstance(k, str) and k.startswith("_nex_")
+        ]
+        if reserved_keys:
+            raise serializers.ValidationError(
+                "config payload must not contain reserved internal keys."
+            )
         if len(json.dumps(value)) > 4096:
             raise serializers.ValidationError(
                 "config payload exceeds maximum allowed size (4096 characters)."

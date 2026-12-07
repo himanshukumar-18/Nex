@@ -138,7 +138,12 @@ async def test_reconcile_removes_orphan_containers_and_staging_dirs(
 
     fake_docker = FakeDockerEngineClient()
     fake_docker.managed_containers = [
-        {"Id": "orphan-dead-1", "State": "exited", "Created": 1000.0},
+        {
+            "Id": "orphan-dead-1",
+            "State": "exited",
+            "Created": 1000.0,
+            "Labels": {"nex.managed": "true", "nex.execution_id": "exec-orphan-old"},
+        },
     ]
     mgr = SandboxExecutionManager(settings, fake_docker)  # type: ignore[arg-type]
     report = await mgr.reconcile_orphans()

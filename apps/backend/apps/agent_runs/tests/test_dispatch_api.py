@@ -126,4 +126,17 @@ class AgentRunDispatchApiTestCase(TestCase):
         response = self.client.post(url, payload, format="json")
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         mock_dispatch.assert_called_once()
+        dispatched_cfg = mock_dispatch.call_args.kwargs["config"]
+        self.assertEqual(dispatched_cfg["_nex_user_id"], str(self.user.id))
+
+    @patch("apps.api.runtime_client.runtime_client.dispatch_execution")
+    def test_create_run_rejects_reserved_nex_config_keys(self, mock_dispatch) -> None:
+        url = "/api/v1/agent-runs/"
+        payload = {
+            "command": "test",
+            "config": {"_nex_user_id": str(self.other_user.id)},
+        }
+        response = self.client.post(url, payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        mock_dispatch.assert_not_called()
 

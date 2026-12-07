@@ -15,6 +15,7 @@ from app.core.config import Settings, get_settings
 from app.core.logging import setup_logging
 from app.engine.docker_client import DockerEngineClient
 from app.engine.manager import SandboxExecutionManager
+from app.engine.policy import load_compact_seccomp_profile
 
 logger = logging.getLogger("sandbox_controller")
 
@@ -23,6 +24,8 @@ logger = logging.getLogger("sandbox_controller")
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     cfg: Settings = getattr(app.state, "settings", None) or get_settings()
     setup_logging("DEBUG" if cfg.app_debug else "INFO")
+    if cfg.sandbox_require_seccomp:
+        load_compact_seccomp_profile()
     docker_client = getattr(app.state, "docker_client", None) or DockerEngineClient(cfg)
     manager = SandboxExecutionManager(cfg, docker_client)
     app.state.settings = cfg
@@ -41,7 +44,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if caps.docker_reachable:
         reconcile = await manager.reconcile_orphans(force_all=False)
         logger.info(
-            "Startup orphan reconciliation [removed_containers=%d, removed_staging=%d]",
+            "Startup orphan reconciliation [preserved_active=%d, removed_containers=%d, removed_staging=%d]",
+            reconcile.preserved_active_containers,
             reconcile.removed_orphan_containers,
             reconcile.removed_staging_dirs,
         )
@@ -49,6 +53,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await manager.close()
         await docker_client.close()
 
 

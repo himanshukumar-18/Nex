@@ -139,6 +139,7 @@ class SandboxExecutionResult(BaseModel):
     stderr_bytes: int = 0
     truncated_stdout: bool = False
     truncated_stderr: bool = False
+    log_stream_error: str = ""
     staged_files: int = 0
     staged_bytes: int = 0
     skipped_files: int = 0
@@ -179,6 +180,7 @@ class ReconcileReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     inspected_containers: int = 0
+    preserved_active_containers: int = 0
     removed_orphan_containers: int = 0
     removed_staging_dirs: int = 0
     errors: list[str] = Field(default_factory=list)

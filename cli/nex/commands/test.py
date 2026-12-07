@@ -228,6 +228,10 @@ def test(
                 ("Cleanup Status", str(result_payload.get("cleanup_status", "—"))),
             ],
         )
+        if result_payload.get("truncated_stdout") or result_payload.get("truncated_stderr"):
+            cli_ctx.output.print_warning(
+                "Sandbox output exceeded the configured byte ceiling and was truncated."
+            )
         if result_payload.get("stdout_excerpt"):
             cli_ctx.output.print_info(str(result_payload["stdout_excerpt"]))
         if final_run.get("status") != "completed":

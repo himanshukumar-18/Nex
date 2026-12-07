@@ -669,6 +669,11 @@ export function RunDetailPage() {
                           <Badge variant={sx.cleanup_status === 'cleaned' ? 'default' : 'yellow'} size="sm">
                             CLEANUP: {String(sx.cleanup_status).toUpperCase()}
                           </Badge>
+                          {(sx.truncated_stdout || sx.truncated_stderr) && (
+                            <Badge variant="yellow" size="sm">
+                              LOGS TRUNCATED
+                            </Badge>
+                          )}
                         </div>
                         <div className="flex items-center gap-3 text-text-secondary">
                           <span>exit={sx.exit_code ?? '—'}</span>

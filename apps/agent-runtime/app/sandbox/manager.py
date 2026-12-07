@@ -25,7 +25,12 @@ from app.sandbox.contracts import (
     SandboxStatus,
     WorkspaceMode,
 )
-from app.sandbox.exceptions import SandboxAuthorizationError, SandboxRuntimeError
+from app.sandbox.exceptions import (
+    SandboxAuthorizationError,
+    SandboxControllerUnavailableError,
+    SandboxRuntimeError,
+)
+from app.sandbox.quota import SandboxQuotaCoordinator
 
 logger = logging.getLogger("agent_runtime.sandbox.manager")
 
@@ -107,31 +112,85 @@ class SandboxRuntimeManager:
             correlation_id=correlation_id,
         )
 
-    async def _acquire_idempotency_and_slot(self, execution_id: str, user_id: str) -> None:
+    async def _acquire_idempotency_and_slot(
+        self,
+        execution_id: str,
+        user_id: str,
+        *,
+        run_id: str = "",
+        owner_token: str = "",
+    ) -> str:
+        token = owner_token or f"owner-{uuid.uuid4().hex}"
         try:
             redis = await get_redis_client()
-            lock_key = f"nex:sandbox:idemp:{execution_id}"
-            acquired = await redis.set(lock_key, "1", ex=600, nx=True)
-            if not acquired:
-                raise SandboxRuntimeError(
-                    "SANDBOX_DUPLICATE_EXECUTION",
-                    f"Duplicate sandbox execution ID '{execution_id}'.",
-                    status_code=409,
-                )
-            active_key = f"nex:sandbox:active:{user_id}"
-            await redis.sadd(active_key, execution_id)
-            await redis.expire(active_key, 900)
-        except SandboxRuntimeError:
-            raise
         except Exception as exc:
-            logger.debug("Redis sandbox coordination skipped/degraded: %s", exc)
+            logger.error("Redis unavailable acquiring sandbox slot [exec=%s]: %s", execution_id, exc)
+            raise SandboxRuntimeError(
+                "SANDBOX_COORDINATION_UNAVAILABLE",
+                "Sandbox concurrency coordination service is unavailable.",
+                status_code=503,
+            ) from exc
 
-    async def _release_slot(self, execution_id: str, user_id: str) -> None:
+        quota = SandboxQuotaCoordinator(redis)
+        await quota.acquire(
+            execution_id=execution_id,
+            user_id=user_id,
+            run_id=run_id,
+            owner_token=token,
+        )
+        return token
+
+    async def _renew_slot_loop(
+        self,
+        *,
+        execution_id: str,
+        user_id: str,
+        run_id: str,
+        owner_token: str,
+        stop_event: asyncio.Event,
+    ) -> None:
+        interval = max(1.0, float(settings.sandbox_slot_renew_interval_seconds))
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+                return
+            except TimeoutError:
+                pass
+            try:
+                redis = await get_redis_client()
+                quota = SandboxQuotaCoordinator(redis)
+                renewed = await quota.renew(
+                    execution_id=execution_id,
+                    user_id=user_id,
+                    run_id=run_id,
+                    owner_token=owner_token,
+                )
+                if not renewed:
+                    logger.warning(
+                        "Sandbox slot lease renewal stopped (lost ownership) [exec=%s]",
+                        execution_id,
+                    )
+                    return
+            except Exception as exc:
+                logger.warning("Sandbox slot lease renewal error [exec=%s]: %s", execution_id, exc)
+
+    async def _release_slot(
+        self,
+        execution_id: str,
+        user_id: str,
+        *,
+        owner_token: str = "",
+    ) -> None:
         try:
             redis = await get_redis_client()
-            await redis.srem(f"nex:sandbox:active:{user_id}", execution_id)
-        except Exception:
-            pass
+            quota = SandboxQuotaCoordinator(redis)
+            await quota.release(
+                execution_id=execution_id,
+                user_id=user_id,
+                owner_token=owner_token or execution_id,
+            )
+        except Exception as exc:
+            logger.warning("Failed releasing sandbox slot [exec=%s]: %s", execution_id, exc)
 
     async def run(
         self,
@@ -181,7 +240,21 @@ class SandboxRuntimeManager:
         )
 
         await self._authorize_with_backend(spec)
-        await self._acquire_idempotency_and_slot(exec_id, user_id)
+        owner_token = await self._acquire_idempotency_and_slot(
+            exec_id,
+            user_id,
+            run_id=run_id,
+        )
+        stop_renew = asyncio.Event()
+        renew_task = asyncio.create_task(
+            self._renew_slot_loop(
+                execution_id=exec_id,
+                user_id=user_id,
+                run_id=run_id,
+                owner_token=owner_token,
+                stop_event=stop_renew,
+            )
+        )
 
         try:
             await self._emit_event(
@@ -195,18 +268,30 @@ class SandboxRuntimeManager:
             outcome = await self._controller.start_execution(spec)
             await self._persist_record(outcome.model_dump(mode="json"))
 
-            await self._emit_event(
-                run_id=run_id,
-                event_type="sandbox.started",
-                message=f"Disposable sandbox container started [profile={command_profile.value}].",
-                data={"execution_id": exec_id, "image_ref": outcome.image_ref},
-                correlation_id=correlation_id,
-            )
+            if outcome.status == SandboxStatus.CREATING.value:
+                await self._emit_event(
+                    run_id=run_id,
+                    event_type="sandbox.creating",
+                    message=f"Preparing clean-room sandbox container [profile={command_profile.value}].",
+                    data={"execution_id": exec_id, "image_ref": outcome.image_ref},
+                    correlation_id=correlation_id,
+                )
 
-            # Poll controller while honoring cooperative cancellation & hard deadline.
+            started_emitted = outcome.status == SandboxStatus.RUNNING.value
+            if started_emitted:
+                await self._emit_event(
+                    run_id=run_id,
+                    event_type="sandbox.started",
+                    message=f"Disposable sandbox container started [profile={command_profile.value}].",
+                    data={"execution_id": exec_id, "image_ref": outcome.image_ref},
+                    correlation_id=correlation_id,
+                )
+
+            # Poll controller while honoring cooperative cancellation, hard deadline, and brief restart tolerance.
             poll_interval = 0.25
             deadline = asyncio.get_running_loop().time() + float(eff_timeout) + 25.0
             cancel_sent = False
+            transient_poll_errors = 0
 
             while outcome.status not in _TERMINAL_STATES:
                 if cancellation_event is not None and cancellation_event.is_set() and not cancel_sent:
@@ -214,29 +299,52 @@ class SandboxRuntimeManager:
                     outcome = await self._controller.cancel_execution(
                         exec_id, correlation_id=correlation_id
                     )
-                    break
+                    if outcome.status in _TERMINAL_STATES:
+                        break
 
-                if asyncio.get_running_loop().time() > deadline:
+                if asyncio.get_running_loop().time() > deadline and not cancel_sent:
                     cancel_sent = True
                     outcome = await self._controller.cancel_execution(
                         exec_id, correlation_id=correlation_id
                     )
-                    break
+                    if outcome.status in _TERMINAL_STATES:
+                        break
 
                 await asyncio.sleep(poll_interval)
-                outcome = await self._controller.get_execution(
-                    exec_id, correlation_id=correlation_id
-                )
+                try:
+                    outcome = await self._controller.get_execution(
+                        exec_id, correlation_id=correlation_id
+                    )
+                    transient_poll_errors = 0
+                except SandboxControllerUnavailableError as poll_exc:
+                    transient_poll_errors += 1
+                    if transient_poll_errors > 4 or asyncio.get_running_loop().time() > deadline:
+                        raise poll_exc
+                    await asyncio.sleep(0.5)
+                    continue
 
-            # Give controller a short moment to finalize cleanup if terminal arrived before cleanup_status updated.
-            if outcome.cleanup_status == "pending":
+                if not started_emitted and outcome.status == SandboxStatus.RUNNING.value:
+                    started_emitted = True
+                    await self._emit_event(
+                        run_id=run_id,
+                        event_type="sandbox.started",
+                        message=f"Disposable sandbox container started [profile={command_profile.value}].",
+                        data={"execution_id": exec_id, "image_ref": outcome.image_ref},
+                        correlation_id=correlation_id,
+                    )
+                    await self._persist_record(outcome.model_dump(mode="json"))
+
+            # Wait briefly for controller to finalize cleanup if terminal arrived before cleanup_status updated.
+            for _ in range(8):
+                if outcome.cleanup_status != "pending":
+                    break
                 await asyncio.sleep(0.15)
                 try:
                     outcome = await self._controller.get_execution(
                         exec_id, correlation_id=correlation_id
                     )
                 except Exception:
-                    pass
+                    break
 
             await self._persist_record(outcome.model_dump(mode="json"))
 
@@ -261,9 +369,33 @@ class SandboxRuntimeManager:
                     "exit_code": outcome.exit_code,
                     "duration_ms": outcome.duration_ms,
                     "cleanup_status": outcome.cleanup_status,
+                    "truncated_stdout": outcome.truncated_stdout,
+                    "truncated_stderr": outcome.truncated_stderr,
+                    "stdout_bytes": outcome.stdout_bytes,
+                    "stderr_bytes": outcome.stderr_bytes,
                 },
                 correlation_id=correlation_id,
             )
+
+            if outcome.cleanup_status == "cleaned":
+                await self._emit_event(
+                    run_id=run_id,
+                    event_type="sandbox.cleaned",
+                    severity="info",
+                    message="Disposable sandbox container and staged workspace cleaned up.",
+                    data={"execution_id": outcome.execution_id, "cleanup_status": outcome.cleanup_status},
+                    correlation_id=correlation_id,
+                )
+            elif outcome.cleanup_status == "cleanup_failed":
+                await self._emit_event(
+                    run_id=run_id,
+                    event_type="sandbox.cleanup_failed",
+                    severity="warning",
+                    message="Sandbox container or workspace staging cleanup failed; orphan reconciliation scheduled.",
+                    data={"execution_id": outcome.execution_id, "cleanup_status": outcome.cleanup_status},
+                    correlation_id=correlation_id,
+                )
+
             return outcome
         except asyncio.CancelledError:
             try:
@@ -275,7 +407,14 @@ class SandboxRuntimeManager:
                 logger.warning("Cleanup cancellation error [exec=%s]: %s", exec_id, cancel_exc)
             raise
         finally:
-            await self._release_slot(exec_id, user_id)
+            stop_renew.set()
+            if not renew_task.done():
+                renew_task.cancel()
+                try:
+                    await renew_task
+                except asyncio.CancelledError:
+                    pass
+            await self._release_slot(exec_id, user_id, owner_token=owner_token)
 
     async def cancel_execution(self, execution_id: str, *, correlation_id: str = "") -> SandboxOutcome:
         return await self._controller.cancel_execution(

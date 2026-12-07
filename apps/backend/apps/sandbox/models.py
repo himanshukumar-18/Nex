@@ -16,6 +16,7 @@ _SECRET_REDACT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"sk-[A-Za-z0-9\-_]{16,}"),
     re.compile(r"AIza[0-9A-Za-z\-_]{20,}"),
     re.compile(r"-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+ PRIVATE KEY-----"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----[\s\S]*$"),
 )
 
 

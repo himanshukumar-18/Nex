@@ -21,6 +21,9 @@ dependencies = [
 [project.scripts]
 nex = "nex.main:app"
 
+[tool.setuptools]
+package-dir = {"" = "cli"}
+
 [tool.setuptools.packages.find]
 where = ["cli"]
 

@@ -93,6 +93,7 @@ class SandboxOutcome(BaseModel):
     stderr_bytes: int = 0
     truncated_stdout: bool = False
     truncated_stderr: bool = False
+    log_stream_error: str = ""
     staged_files: int = 0
     staged_bytes: int = 0
     skipped_files: int = 0

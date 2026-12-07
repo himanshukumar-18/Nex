@@ -82,11 +82,75 @@ class SandboxPolicyError(ValueError):
         super().__init__(message)
 
 
+NAMESPACE_CLONE_MASK = 0x7E020000
+
+
+def validate_seccomp_profile(raw: Any) -> dict[str, Any]:
+    """Validate restrictive seccomp profile structure and clone/namespace invariants."""
+    if not isinstance(raw, dict):
+        raise SandboxPolicyError("SANDBOX_SECCOMP_INVALID", "Seccomp profile must be a JSON object.")
+    if raw.get("defaultAction") != "SCMP_ACT_ERRNO":
+        raise SandboxPolicyError(
+            "SANDBOX_SECCOMP_INVALID",
+            "Seccomp profile must fail closed with defaultAction SCMP_ACT_ERRNO.",
+        )
+    syscalls = raw.get("syscalls")
+    if not isinstance(syscalls, list) or not syscalls:
+        raise SandboxPolicyError(
+            "SANDBOX_SECCOMP_INVALID",
+            "Seccomp profile must define non-empty syscalls rules.",
+        )
+
+    for rule in syscalls:
+        if not isinstance(rule, dict):
+            raise SandboxPolicyError(
+                "SANDBOX_SECCOMP_INVALID",
+                "Seccomp syscall entry must be an object.",
+            )
+        action = rule.get("action")
+        names = rule.get("names")
+        if not isinstance(names, list):
+            raise SandboxPolicyError(
+                "SANDBOX_SECCOMP_INVALID",
+                "Seccomp syscall entry must define a names list.",
+            )
+        if action == "SCMP_ACT_ALLOW":
+            for forbidden in ("clone3", "unshare", "setns"):
+                if forbidden in names:
+                    raise SandboxPolicyError(
+                        "SANDBOX_SECCOMP_INVALID",
+                        f"Seccomp profile must not allow '{forbidden}' under SCMP_ACT_ALLOW.",
+                    )
+            if "clone" in names:
+                args = rule.get("args")
+                has_ns_mask = isinstance(args, list) and any(
+                    isinstance(a, dict)
+                    and a.get("index") == 0
+                    and a.get("op") == "SCMP_CMP_MASKED_EQ"
+                    and a.get("value") == NAMESPACE_CLONE_MASK
+                    and a.get("valueTwo") == 0
+                    for a in args
+                )
+                if not has_ns_mask:
+                    raise SandboxPolicyError(
+                        "SANDBOX_SECCOMP_INVALID",
+                        "Seccomp profile must restrict 'clone' with namespace bitmask filter.",
+                    )
+    return raw
+
+
 @lru_cache(maxsize=1)
 def load_compact_seccomp_profile() -> str:
-    """Load and compact-serialize the repository's restrictive seccomp JSON."""
+    """Load, validate, and compact-serialize the repository's restrictive seccomp JSON."""
     profile_path = Path(__file__).resolve().parent / "seccomp.json"
-    raw = json.loads(profile_path.read_text(encoding="utf-8"))
+    try:
+        raw = json.loads(profile_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SandboxPolicyError(
+            "SANDBOX_SECCOMP_INVALID",
+            f"Failed to load seccomp profile: {exc}",
+        ) from exc
+    validate_seccomp_profile(raw)
     return json.dumps(raw, separators=(",", ":"))
 
 

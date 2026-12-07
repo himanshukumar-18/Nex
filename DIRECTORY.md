@@ -3,7 +3,7 @@
 > **Status: Step 17 Isolated Docker Code Sandbox Integrated** — NEX implements an isolated, disposable Docker Code Sandbox (`apps/sandbox-controller/`, hardened runtime images, Django `apps.sandbox`, FastAPI `TestWorkflow`, CLI `nex test --dispatch`, React Sandbox tab) alongside Step 16's MCP Host & Client platform and NEX's Repository Intelligence & pgvector Hybrid RAG foundation. Follows the platform philosophy: **Understand → Plan → Build → Verify → Ship**.
 > - **Isolated Docker Code Sandbox (Step 17 — see [docs/DOCKER_SANDBOX.md](docs/DOCKER_SANDBOX.md))**:
 >   - **Controller Boundary (`apps/sandbox-controller/`)**: Independent internal FastAPI service exclusively managing Docker containers (`X-Internal-Service-Key` auth, strict `extra="forbid"` schemas, no host ports, no Nginx route; zero `/var/run/docker.sock` in Django or FastAPI).
->   - **Hardened Disposable Runtime (`sandbox-python`, `sandbox-node`)**: Non-root `10001:10001`, `cap_drop=ALL`, `no-new-privileges`, custom `seccomp.json`, `read_only` rootfs, `noexec` tmpfs, `network_mode=none`, `PidsLimit`, memory/CPU/ulimits, immutable image allowlist, clean-room `volume-subpath` staging stripping `.git`/`.env*`/`*.pem`/`*.key`/symlinks, empty-by-default `SANDBOX_ENV_ALLOWLIST`, fail-closed host capability probing (`SANDBOX_REQUIRE_SECCOMP`/`APPARMOR`/`ROOTLESS`), and orphan reconciliation.
+>   - **Hardened Disposable Runtime (`sandbox-python`, `sandbox-node`) & Reliability (Step 17.3)**: Non-root `10001:10001`, `cap_drop=ALL`, `no-new-privileges`, custom `seccomp.json` (denying `clone3`/`unshare`/`setns` and bitmask-filtering `clone` against all `CLONE_NEW*` flags), `read_only` rootfs, `noexec` tmpfs, `network_mode=none`, `PidsLimit`, memory/CPU/ulimits, immutable `@sha256:` image pinning & complete mTLS validation in production, O(1) bounded multiplexed log streaming (`IncrementalDockerLogDemuxer`), atomic per-user/global concurrency quotas (`SandboxQuotaCoordinator` Redis Lua + controller locks), durable restart recovery (`ExecutionStateStore` + lease-checked `reconcile_orphans`), monotonic state transitions, clean-room `volume-subpath` staging stripping `.git`/`.env*`/`*.pem`/`*.key`/symlinks, empty-by-default `SANDBOX_ENV_ALLOWLIST`, fail-closed host capability probing.
 >   - **Full-Stack Integration**: Django `SandboxExecution` model + `SecurityAuditEvent` records (`/api/v1/sandbox/*`, `/api/v1/agent-runs/<id>/sandbox/`, `/api/v1/internal/sandbox/*`), FastAPI `SandboxRuntimeManager` + LangGraph `TestWorkflow`, CLI `nex test --repo <UUID> --dispatch`, React `RunDetailPage` Code Sandbox tab & `sandbox.*` SSE streaming.
 > - **MCP Tool System (Step 16 — see [docs/MCP_TOOL_SYSTEM.md](docs/MCP_TOOL_SYSTEM.md))**:
 >   - **Official Protocol & Transports**: Uses `mcp==1.30.0` + `jsonschema==4.23.0` (`NexMCPClient`, `MCPConnectionManager`) supporting Streamable HTTP, admin-restricted STDIO (`mcp_allow_stdio=false` default), and in-memory `internal_adapter` streams with dedicated single-task `AsyncExitStack` lifecycle cleanup.
@@ -295,12 +295,13 @@ nex - ai software engineer/
 │       │   │   │   └── schemas.py       # Parsed symbols, chunks, dependencies & impact schemas
 │       │   │   ├── state.py             # AgentState TypedDict and make_initial_state
 │       │   │   └── test_workflow.py     # Step 17 Sandboxed verification LangGraph workflow (TestWorkflow)
-│       │   ├── sandbox/                 # Step 17 Sandbox Controller client & orchestration
+│       │   ├── sandbox/                 # Step 17 / 17.3 Sandbox Controller client, Lua concurrency quotas & orchestration
 │       │   │   ├── __init__.py
 │       │   │   ├── client.py            # Async HTTP client to sandbox-controller (X-Internal-Service-Key)
 │       │   │   ├── contracts.py         # Strict Pydantic SandboxRunSpec & SandboxOutcome schemas
 │       │   │   ├── exceptions.py        # Domain exceptions
-│       │   │   └── manager.py           # Pre-flight Django auth, Redis concurrency/idempotency, cancellation & SSE events
+│       │   │   ├── manager.py           # Pre-flight Django auth, atomic quota leases, restart poll resilience & SSE events
+│       │   │   └── quota.py             # Redis DB 1 Lua scripts for per-user/global concurrency & fenced leases
 │       │   └── services/                # Business-logic services
 │       │       ├── __init__.py          # Services export
 │       │       └── coordinator.py       # ExecutionCoordinator (claims, background tasks, timeouts, reporting)
@@ -336,7 +337,7 @@ nex - ai software engineer/
 │       ├── app/
 │       │   ├── main.py                  # Lifespan, Docker capability probe & startup orphan reconciliation
 │       │   ├── core/                    # Config, InternalServiceAuthMiddleware, secret-scrubbing logger
-│       │   ├── engine/                  # Contracts, custom seccomp.json, policy engine, clean-room staging, Docker HTTP client, manager
+│       │   ├── engine/                  # Contracts, custom seccomp.json, policy engine, clean-room staging, streaming Docker client, durable state store, manager
 │       │   └── api/                     # /health, /health/ready, /api/v1/sandbox/{capabilities,executions,reconcile}
 │       └── tests/                       # Controller unit tests + live Docker containment probes
 │
