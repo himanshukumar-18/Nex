@@ -364,6 +364,93 @@ class MCPAllowlistAndSecretIsolationTests(TestCase):
         self.assertNotIn(valid_key, res_valid.stdout)
         self.assertNotIn(valid_key, res_valid.stderr)
 
+        # 4. Mandatory even if MCP_ENABLED=false in production
+        env_disabled_missing = dict(base_env)
+        env_disabled_missing["MCP_ENABLED"] = "false"
+        env_disabled_missing["MCP_CREDENTIALS_ENCRYPTION_KEY"] = ""
+        res_disabled = subprocess.run(
+            [sys.executable, "-c", "import django; django.setup()"],
+            cwd=backend_dir,
+            env=env_disabled_missing,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res_disabled.returncode, 0)
+        self.assertIn("FATAL: MCP_CREDENTIALS_ENCRYPTION_KEY", res_disabled.stderr)
+
+    def test_production_settings_validates_hosts_cors_rate_limit_and_db(self) -> None:
+        valid_key = Fernet.generate_key().decode("ascii")
+        base_env = {
+            **os.environ,
+            "DJANGO_SETTINGS_MODULE": "config.settings.production",
+            "DJANGO_SECRET_KEY": "p" * 64,
+            "DJANGO_ALLOWED_HOSTS": "app.nex.dev,api.nex.dev",
+            "RATE_LIMIT_HMAC_SECRET": "r" * 40,
+            "INTERNAL_SERVICE_SECRET": "i" * 40,
+            "POSTGRES_PASSWORD": "pass",
+            "DATABASE_URL": "postgres://nex:pass@postgres:5432/nex",
+            "REDIS_URL": "redis://redis:6379/0",
+            "MCP_CREDENTIALS_ENCRYPTION_KEY": valid_key,
+        }
+        backend_dir = str(Path(__file__).resolve().parents[3])
+
+        # Missing or placeholder RATE_LIMIT_HMAC_SECRET -> exits non-zero without echoing secret
+        for bad_rl in ("", "short", "change-me-generate-with-secrets-token-hex-32"):
+            env_bad_rl = {**base_env, "RATE_LIMIT_HMAC_SECRET": bad_rl}
+            res = subprocess.run(
+                [sys.executable, "-c", "import django; django.setup()"],
+                cwd=backend_dir,
+                env=env_bad_rl,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("FATAL: RATE_LIMIT_HMAC_SECRET", res.stderr)
+            if bad_rl:
+                self.assertNotIn(bad_rl, res.stderr)
+
+        # URLs or wildcards in DJANGO_ALLOWED_HOSTS -> exits non-zero
+        for bad_hosts in ("http://localhost:3000/", "https://app.nex.dev/api", "*"):
+            env_bad_hosts = {**base_env, "DJANGO_ALLOWED_HOSTS": bad_hosts}
+            res = subprocess.run(
+                [sys.executable, "-c", "import django; django.setup()"],
+                cwd=backend_dir,
+                env=env_bad_hosts,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("FATAL: DJANGO_ALLOWED_HOSTS", res.stderr)
+
+        # CORS_ALLOWED_ORIGINS defaults to empty [] in production (never localhost)
+        env_no_cors = dict(base_env)
+        env_no_cors.pop("CORS_ALLOWED_ORIGINS", None)
+        res_ok = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import django; from django.conf import settings; django.setup(); print(settings.ALLOWED_HOSTS, settings.CORS_ALLOWED_ORIGINS)",
+            ],
+            cwd=backend_dir,
+            env=env_no_cors,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+        self.assertIn("['app.nex.dev', 'api.nex.dev'] []", res_ok.stdout)
+
+        # Placeholder DB password rejected in production
+        env_bad_db = {**base_env, "DATABASE_URL": "postgres://nex:change-me@postgres:5432/nex", "POSTGRES_PASSWORD": "change-me"}
+        res_db = subprocess.run(
+            [sys.executable, "-c", "import django; django.setup()"],
+            cwd=backend_dir,
+            env=env_bad_db,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(res_db.returncode, 0)
+        self.assertIn("FATAL: DATABASE_URL", res_db.stderr)
+
 
 class MCPHostEnvCredentialHardeningTests(TestCase):
     """Verify host env-var credential restrictions, blocked platform secrets, and allowlist enforcement."""

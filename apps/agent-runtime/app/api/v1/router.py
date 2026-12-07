@@ -10,6 +10,7 @@ import datetime
 from app.api.v1.internal_mcp_router import internal_mcp_router
 from app.api.v1.internal_repo_router import internal_repo_router
 from app.api.v1.internal_router import internal_router
+from app.api.v1.internal_sandbox_router import internal_sandbox_router
 from app.api.v1.schemas import (
     AgentTaskRequest,
     AgentTaskResponse,
@@ -24,6 +25,7 @@ api_v1_router = APIRouter(prefix=settings.api_prefix)
 api_v1_router.include_router(internal_router)
 api_v1_router.include_router(internal_repo_router)
 api_v1_router.include_router(internal_mcp_router)
+api_v1_router.include_router(internal_sandbox_router)
 
 
 @api_v1_router.get("/status", tags=["Status"])

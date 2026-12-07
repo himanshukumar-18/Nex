@@ -546,6 +546,20 @@ class AgentRuntimeClient:
             custom_headers=headers,
         )
 
+    def cancel_sandbox_execution(
+        self,
+        execution_id: str,
+        correlation_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Cancel an active disposable sandbox execution via FastAPI runtime."""
+        self._validate_path_segment(execution_id, "execution_id")
+        headers = {self.CORRELATION_ID_HEADER: correlation_id} if correlation_id else None
+        return self.request(
+            "POST",
+            f"/api/v1/internal/sandbox/executions/{execution_id}/cancel/",
+            custom_headers=headers,
+        )
+
     def get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return self.request("GET", path, params=params)
 

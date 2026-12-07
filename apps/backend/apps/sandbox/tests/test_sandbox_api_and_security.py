@@ -1,0 +1,164 @@
+"""Django Backend Sandbox API, Authorization, and Audit Tests (Step 17)."""
+
+from __future__ import annotations
+
+import uuid
+from unittest.mock import patch
+
+from django.contrib.auth import get_user_model
+from django.test import override_settings
+from rest_framework import status
+from rest_framework.test import APITestCase
+
+from apps.audit_logs.models import SecurityAuditEvent
+from apps.repositories.models import GitHubInstallation, Repository
+from apps.sandbox.models import SandboxExecution
+
+User = get_user_model()
+
+
+class SandboxBackendSecurityTests(APITestCase):
+    def setUp(self) -> None:
+        self.user_a = User.objects.create_user(
+            firebase_uid="fb-sbx-a",
+            email="sbx-a@example.com",
+            role="developer",
+        )
+        self.user_b = User.objects.create_user(
+            firebase_uid="fb-sbx-b",
+            email="sbx-b@example.com",
+            role="developer",
+        )
+        self.inst_a = GitHubInstallation.objects.create(
+            user=self.user_a,
+            installation_id=710001,
+            account_login="alice",
+        )
+        self.inst_b = GitHubInstallation.objects.create(
+            user=self.user_b,
+            installation_id=710002,
+            account_login="bob",
+        )
+        self.repo_a = Repository.objects.create(
+            installation=self.inst_a,
+            owner=self.user_a,
+            github_repo_id=910001,
+            full_name="alice/app",
+            name="app",
+            owner_login="alice",
+            default_branch="main",
+            html_url="https://github.com/alice/app",
+            clone_url="https://github.com/alice/app.git",
+        )
+        self.repo_b = Repository.objects.create(
+            installation=self.inst_b,
+            owner=self.user_b,
+            github_repo_id=910002,
+            full_name="bob/secret-repo",
+            name="secret-repo",
+            owner_login="bob",
+            default_branch="main",
+            html_url="https://github.com/bob/secret-repo",
+            clone_url="https://github.com/bob/secret-repo.git",
+        )
+        self.internal_headers = {
+            "HTTP_X_INTERNAL_SERVICE_KEY": "nex-internal-dev-key-change-in-production",
+        }
+
+    def test_internal_authorize_requires_service_key(self) -> None:
+        resp = self.client.post(
+            "/api/v1/internal/sandbox/authorize/",
+            {"user_id": str(self.user_a.id), "repository_id": str(self.repo_a.id)},
+            format="json",
+        )
+        self.assertIn(resp.status_code, (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN))
+
+    def test_internal_authorize_denies_cross_user_repository(self) -> None:
+        with override_settings(INTERNAL_SERVICE_SECRET="nex-internal-dev-key-change-in-production"):
+            resp = self.client.post(
+                "/api/v1/internal/sandbox/authorize/",
+                {"user_id": str(self.user_a.id), "repository_id": str(self.repo_b.id)},
+                format="json",
+                **self.internal_headers,
+            )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertFalse(resp.data["allowed"])
+        self.assertTrue(
+            SecurityAuditEvent.objects.filter(
+                event_type=SecurityAuditEvent.EventType.SANDBOX_EXECUTION_DENIED
+            ).exists()
+        )
+
+    def test_internal_authorize_allows_owned_repository(self) -> None:
+        with override_settings(INTERNAL_SERVICE_SECRET="nex-internal-dev-key-change-in-production"):
+            resp = self.client.post(
+                "/api/v1/internal/sandbox/authorize/",
+                {"user_id": str(self.user_a.id), "repository_id": str(self.repo_a.id)},
+                format="json",
+                **self.internal_headers,
+            )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(resp.data["allowed"])
+
+    def test_execution_record_upsert_scrubs_secrets_and_isolates_users(self) -> None:
+        exec_id = f"sbx-{uuid.uuid4().hex[:12]}"
+        with override_settings(INTERNAL_SERVICE_SECRET="nex-internal-dev-key-change-in-production"):
+            resp = self.client.post(
+                "/api/v1/internal/sandbox/executions/",
+                {
+                    "execution_id": exec_id,
+                    "user_id": str(self.user_a.id),
+                    "repository_id": str(self.repo_a.id),
+                    "runtime_profile": "python",
+                    "command_profile": "pytest",
+                    "argv": ["python3", "-m", "pytest"],
+                    "status": "succeeded",
+                    "cleanup_status": "cleaned",
+                    "exit_code": 0,
+                    "stdout_excerpt": "1 passed token=ghp_1234567890abcdef12345678",
+                    "security_profile": {"non_root_uid": 10001, "cap_drop_all": True},
+                },
+                format="json",
+                **self.internal_headers,
+            )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        rec = SandboxExecution.objects.get(execution_id=exec_id)
+        self.assertNotIn("ghp_", rec.stdout_excerpt)
+        self.assertIn("[REDACTED]", rec.stdout_excerpt)
+
+        # User B cannot see User A's sandbox execution
+        self.client.force_authenticate(user=self.user_b)
+        list_b = self.client.get("/api/v1/sandbox/executions/")
+        self.assertEqual(list_b.status_code, status.HTTP_200_OK)
+        self.assertEqual(list_b.data["executions"], [])
+
+        detail_b = self.client.get(f"/api/v1/sandbox/executions/{exec_id}/")
+        self.assertEqual(detail_b.status_code, status.HTTP_404_NOT_FOUND)
+
+        # User A can inspect own execution
+        self.client.force_authenticate(user=self.user_a)
+        detail_a = self.client.get(f"/api/v1/sandbox/executions/{exec_id}/")
+        self.assertEqual(detail_a.status_code, status.HTTP_200_OK)
+        self.assertEqual(detail_a.data["status"], "succeeded")
+
+    def test_cancel_endpoint_blocks_cross_user_and_delegates_to_runtime(self) -> None:
+        exec_id = f"sbx-{uuid.uuid4().hex[:12]}"
+        SandboxExecution.objects.create(
+            execution_id=exec_id,
+            user=self.user_a,
+            repository=self.repo_a,
+            status=SandboxExecution.Status.RUNNING,
+        )
+
+        # Cross-user cancel denied cleanly (404 from user-scoped queryset)
+        self.client.force_authenticate(user=self.user_b)
+        res_b = self.client.post(f"/api/v1/sandbox/executions/{exec_id}/cancel/")
+        self.assertEqual(res_b.status_code, status.HTTP_404_NOT_FOUND)
+
+        # Owner cancel delegates to FastAPI runtime client
+        self.client.force_authenticate(user=self.user_a)
+        with patch("apps.sandbox.views.runtime_client.cancel_sandbox_execution") as mock_cancel:
+            mock_cancel.return_value = {"execution_id": exec_id, "status": "cancelling"}
+            res_a = self.client.post(f"/api/v1/sandbox/executions/{exec_id}/cancel/")
+        self.assertEqual(res_a.status_code, status.HTTP_202_ACCEPTED)
+        mock_cancel.assert_called_once()

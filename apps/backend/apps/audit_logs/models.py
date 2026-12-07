@@ -110,6 +110,34 @@ class SecurityAuditEvent(BaseModel):
             "mcp_approval_decided",
             "MCP Approval Decided",
         )
+        SANDBOX_EXECUTION_STARTED = (
+            "sandbox_execution_started",
+            "Sandbox Execution Started",
+        )
+        SANDBOX_EXECUTION_COMPLETED = (
+            "sandbox_execution_completed",
+            "Sandbox Execution Completed",
+        )
+        SANDBOX_EXECUTION_FAILED = (
+            "sandbox_execution_failed",
+            "Sandbox Execution Failed",
+        )
+        SANDBOX_EXECUTION_DENIED = (
+            "sandbox_execution_denied",
+            "Sandbox Execution Denied",
+        )
+        SANDBOX_EXECUTION_TIMED_OUT = (
+            "sandbox_execution_timed_out",
+            "Sandbox Execution Timed Out",
+        )
+        SANDBOX_EXECUTION_CANCELLED = (
+            "sandbox_execution_cancelled",
+            "Sandbox Execution Cancelled",
+        )
+        SANDBOX_CLEANUP_FAILED = (
+            "sandbox_cleanup_failed",
+            "Sandbox Cleanup Failed",
+        )
 
     event_type = models.CharField(
         max_length=64,

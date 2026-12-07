@@ -11,6 +11,7 @@ import { RunObservabilityPanel } from '@/components/runs/RunObservabilityPanel';
 import { InspectionReportViewer } from '@/components/runs/InspectionReportViewer';
 import { runsApi } from '@/services/runsApi';
 import { mcpApi } from '@/services/mcpApi';
+import { sandboxApi } from '@/services/sandboxApi';
 import {
   ChevronLeft,
   Clock,
@@ -106,6 +107,7 @@ export function RunDetailPage() {
   const [cancelError, setCancelError] = useState(null);
   const [mcpExecutions, setMcpExecutions] = useState([]);
   const [mcpApprovals, setMcpApprovals] = useState([]);
+  const [sandboxExecutions, setSandboxExecutions] = useState([]);
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [approvalNotice, setApprovalNotice] = useState(null);
 
@@ -119,11 +121,12 @@ export function RunDetailPage() {
       }
 
       try {
-        const [runData, telData, mcpExecRes, mcpApprRes] = await Promise.allSettled([
+        const [runData, telData, mcpExecRes, mcpApprRes, sandboxRes] = await Promise.allSettled([
           runsApi.getRun(runId),
           runsApi.getRunTelemetry(runId),
           mcpApi?.getExecutions ? mcpApi.getExecutions({ agent_run_id: runId }) : Promise.resolve({ executions: [] }),
           mcpApi?.getApprovals ? mcpApi.getApprovals({ agent_run_id: runId }) : Promise.resolve({ approvals: [] }),
+          sandboxApi?.getRunSandboxExecutions ? sandboxApi.getRunSandboxExecutions(runId) : Promise.resolve({ executions: [] }),
         ]);
 
         if (mcpExecRes.status === 'fulfilled' && mcpExecRes.value?.executions) {
@@ -131,6 +134,9 @@ export function RunDetailPage() {
         }
         if (mcpApprRes.status === 'fulfilled' && mcpApprRes.value?.approvals) {
           setMcpApprovals(mcpApprRes.value.approvals);
+        }
+        if (sandboxRes.status === 'fulfilled' && sandboxRes.value?.executions) {
+          setSandboxExecutions(sandboxRes.value.executions);
         }
 
         if (runData.status === 'fulfilled' && runData.value) {
@@ -232,6 +238,15 @@ export function RunDetailPage() {
       });
     }
 
+    if (run?.command === 'test' || sandboxExecutions.length > 0) {
+      list.push({
+        id: 'sandbox',
+        label: 'Code Sandbox',
+        icon: <Terminal size={14} />,
+        count: sandboxExecutions.length > 0 ? sandboxExecutions.length : undefined,
+      });
+    }
+
     if (run?.status === 'failed' || run?.error) {
       list.push({
         id: 'diagnostics',
@@ -241,7 +256,7 @@ export function RunDetailPage() {
     }
 
     return list;
-  }, [run, mcpExecutions.length, mcpApprovals.length]);
+  }, [run, mcpExecutions.length, mcpApprovals.length, sandboxExecutions.length]);
 
   const pendingMcpForRun = useMemo(
     () => mcpApprovals.find((a) => a.status === 'pending'),
@@ -609,7 +624,98 @@ export function RunDetailPage() {
           </div>
         )}
 
-        {/* Tab 5: Failure & Diagnostics */}
+        {/* Tab 5: Code Sandbox Executions */}
+        {activeTab === 'sandbox' && (
+          <div className="flex flex-col gap-4" data-testid="tab-content-sandbox">
+            <div className="p-4 bg-surface-elevated border border-border rounded flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-xs font-mono font-bold uppercase tracking-wider text-text-secondary">
+                  Disposable Docker Sandbox Containers ({sandboxExecutions.length})
+                </span>
+                <span className="text-[11px] font-mono text-text-secondary">
+                  NON-ROOT · CAP_DROP=ALL · READ-ONLY ROOTFS · NETWORK=NONE
+                </span>
+              </div>
+              {sandboxExecutions.length === 0 ? (
+                <p className="text-xs font-mono text-text-secondary">
+                  No isolated sandbox container executions recorded for this run yet.
+                </p>
+              ) : (
+                <div className="flex flex-col gap-3">
+                  {sandboxExecutions.map((sx) => (
+                    <div
+                      key={sx.execution_id || sx.id}
+                      className="p-3 bg-bg-secondary border border-border rounded flex flex-col gap-2 text-xs font-mono"
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-bold text-accent-primary">
+                            {sx.runtime_profile?.toUpperCase()} / {sx.command_profile}
+                          </span>
+                          <Badge
+                            variant={
+                              sx.status === 'succeeded'
+                                ? 'green'
+                                : sx.status === 'running' || sx.status === 'creating'
+                                ? 'cyan'
+                                : sx.status === 'timed_out'
+                                ? 'yellow'
+                                : 'red'
+                            }
+                            size="sm"
+                          >
+                            {String(sx.status).toUpperCase()}
+                          </Badge>
+                          <Badge variant={sx.cleanup_status === 'cleaned' ? 'default' : 'yellow'} size="sm">
+                            CLEANUP: {String(sx.cleanup_status).toUpperCase()}
+                          </Badge>
+                        </div>
+                        <div className="flex items-center gap-3 text-text-secondary">
+                          <span>exit={sx.exit_code ?? '—'}</span>
+                          <span>
+                            {sx.duration_ms != null ? `${Number(sx.duration_ms).toFixed(0)}ms` : '—'}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 text-[10px] text-text-secondary">
+                        {sx.image_ref && (
+                          <span className="px-1.5 py-0.5 bg-surface-elevated border border-border rounded">
+                            img:{sx.image_ref}
+                          </span>
+                        )}
+                        {sx.security_profile?.seccomp_applied && (
+                          <span className="px-1.5 py-0.5 bg-surface-elevated border border-border rounded">
+                            seccomp:{sx.security_profile.seccomp_mode}
+                          </span>
+                        )}
+                        {sx.security_profile?.apparmor_applied && (
+                          <span className="px-1.5 py-0.5 bg-surface-elevated border border-border rounded">
+                            apparmor
+                          </span>
+                        )}
+                        <span className="px-1.5 py-0.5 bg-surface-elevated border border-border rounded">
+                          mode:{sx.workspace_mode}
+                        </span>
+                      </div>
+                      {sx.stdout_excerpt && (
+                        <pre className="p-2 bg-bg-primary border border-border rounded overflow-x-auto text-[11px] text-text-primary whitespace-pre-wrap max-h-48">
+                          {sx.stdout_excerpt}
+                        </pre>
+                      )}
+                      {sx.stderr_excerpt && (
+                        <pre className="p-2 bg-bg-primary border border-status-danger/40 rounded overflow-x-auto text-[11px] text-status-danger whitespace-pre-wrap max-h-36">
+                          {sx.stderr_excerpt}
+                        </pre>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Tab 6: Failure & Diagnostics */}
         {activeTab === 'diagnostics' && (
           <div className="flex flex-col gap-4" data-testid="tab-content-diagnostics">
             <Alert variant="danger" title="AGENT RUN FAILURE DIAGNOSTICS">

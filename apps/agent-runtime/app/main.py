@@ -43,14 +43,16 @@ def _register_workflows() -> None:
     """
     from app.agents.execution import STUB_WORKFLOWS
     from app.agents.inspect_workflow import InspectWorkflow
+    from app.agents.test_workflow import TestWorkflow
     from app.workflows.registry import workflow_registry
 
-    # Register real Phase 4 workflows
+    # Register real workflows
     workflow_registry.register("inspect", InspectWorkflow())
+    workflow_registry.register("test", TestWorkflow())
 
-    # Register remaining stub workflows for review, fix, test, security
+    # Register remaining stub workflows for review, fix, security
     for command, workflow in STUB_WORKFLOWS.items():
-        if command != "inspect":
+        if command not in ("inspect", "test"):
             workflow_registry.register(command, workflow)
             logger.info("Registered stub workflow for '%s' (Phase 3 placeholder)", command)
 

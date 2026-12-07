@@ -14,11 +14,11 @@ import re
 from typing import Any
 
 import httpx
-from mcp.server.fastmcp import FastMCP
-
 from app.core.config import Settings
 from app.core.config import settings as global_settings
 from app.mcp.security import scrub_secrets_from_text
+
+from mcp.server.fastmcp import FastMCP
 
 _CONTAINER_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
 

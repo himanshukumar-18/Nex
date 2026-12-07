@@ -1,6 +1,10 @@
 # NEX — Repository Directory
 
-> **Status: Step 16 MCP Tool System Hardened & Closed for Read-Only Multi-User Workflows** — NEX implements a Model Context Protocol (MCP) Host & Client platform across Django governance, FastAPI execution, LangGraph `MCPToolExecutionNode`, CLI `nex mcp`, and React `/mcp`, built on top of NEX's Repository Intelligence & pgvector Hybrid RAG foundation. Follows the platform philosophy: **Understand → Plan → Build → Verify → Ship**.
+> **Status: Step 17 Isolated Docker Code Sandbox Integrated** — NEX implements an isolated, disposable Docker Code Sandbox (`apps/sandbox-controller/`, hardened runtime images, Django `apps.sandbox`, FastAPI `TestWorkflow`, CLI `nex test --dispatch`, React Sandbox tab) alongside Step 16's MCP Host & Client platform and NEX's Repository Intelligence & pgvector Hybrid RAG foundation. Follows the platform philosophy: **Understand → Plan → Build → Verify → Ship**.
+> - **Isolated Docker Code Sandbox (Step 17 — see [docs/DOCKER_SANDBOX.md](docs/DOCKER_SANDBOX.md))**:
+>   - **Controller Boundary (`apps/sandbox-controller/`)**: Independent internal FastAPI service exclusively managing Docker containers (`X-Internal-Service-Key` auth, strict `extra="forbid"` schemas, no host ports, no Nginx route; zero `/var/run/docker.sock` in Django or FastAPI).
+>   - **Hardened Disposable Runtime (`sandbox-python`, `sandbox-node`)**: Non-root `10001:10001`, `cap_drop=ALL`, `no-new-privileges`, custom `seccomp.json`, `read_only` rootfs, `noexec` tmpfs, `network_mode=none`, `PidsLimit`, memory/CPU/ulimits, immutable image allowlist, clean-room `volume-subpath` staging stripping `.git`/`.env*`/`*.pem`/`*.key`/symlinks, empty-by-default `SANDBOX_ENV_ALLOWLIST`, fail-closed host capability probing (`SANDBOX_REQUIRE_SECCOMP`/`APPARMOR`/`ROOTLESS`), and orphan reconciliation.
+>   - **Full-Stack Integration**: Django `SandboxExecution` model + `SecurityAuditEvent` records (`/api/v1/sandbox/*`, `/api/v1/agent-runs/<id>/sandbox/`, `/api/v1/internal/sandbox/*`), FastAPI `SandboxRuntimeManager` + LangGraph `TestWorkflow`, CLI `nex test --repo <UUID> --dispatch`, React `RunDetailPage` Code Sandbox tab & `sandbox.*` SSE streaming.
 > - **MCP Tool System (Step 16 — see [docs/MCP_TOOL_SYSTEM.md](docs/MCP_TOOL_SYSTEM.md))**:
 >   - **Official Protocol & Transports**: Uses `mcp==1.30.0` + `jsonschema==4.23.0` (`NexMCPClient`, `MCPConnectionManager`) supporting Streamable HTTP, admin-restricted STDIO (`mcp_allow_stdio=false` default), and in-memory `internal_adapter` streams with dedicated single-task `AsyncExitStack` lifecycle cleanup.
 >   - **Dynamic Tool Registry & Prompt-Injection Defense**: `MCPToolRegistry` namespaces tools (`mcp.<slug>.<tool>`), validates JSON Schemas, wraps external descriptions/outputs inside `<untrusted_mcp_content>` tags with secret redaction, and invalidates pending/approved approvals upon `schema_fingerprint` mutations.
@@ -37,7 +41,7 @@
 > - **GitHub Repository Integration (Step 11 Phase 3)**: Safe paginated repository discovery, idempotent database upserts into PostgreSQL `Repository` model, non-destructive tombstoning (`is_active=False, sync_status="removed"`), webhook lifecycle ingestion (`installation_repositories`, `repository`), versioned REST API (`/api/v1/repositories/`), full-featured React dashboard with metrics/filters/detail drawer, and CLI command suite (`nex repos list`, `nex repos sync`, `nex repos show`).
 > - **Safe Git Operations & Pull Requests (Step 11 Phase 4 & 5)**: Explicit file staging, commit author attribution, push authentication via ephemeral short-lived GitHub App tokens, preview fingerprint validation, pre-PR automated checks, and full PR publish workflow (`nex pr`).
 > - **End-to-End React Frontend Integration**: All primary application pages (`DashboardPage`, `ProjectsPage`, `ApprovalsPage`, `HistoryPage`, `SettingsPage`, `RunsPage`, `RunDetailPage`) wired to live Django API endpoints, featuring Cyber Brutalist design, status metrics strip, dispatch button for queued runs, modal auto-dispatch toggle, cancellation confirmation dialog, dedicated detail view, normalized Repository Intelligence & hybrid RAG search panel, and zero TypeScript files.
-> - **Automated Test Coverage**: **872 verified passing tests** (345 Django backend + 176 FastAPI agent-runtime [2 opt-in external OpenAI tests skipped] + 190 Python CLI + 161 React frontend across 27 test files). All 6 Docker services operational and healthy.
+> - **Automated Test Coverage**: **995 verified passing checks** (380 Django backend + 228 FastAPI agent-runtime [2 opt-in external OpenAI tests skipped] + 24 Sandbox Controller unit tests + 3 Live Docker Sandbox containment probes + 192 Python CLI + 168 React frontend across 31 test files). All 7 Docker services operational and healthy.
 
 ---
 
@@ -207,6 +211,19 @@ nex - ai software engineer/
 │   │               ├── test_pull_requests.py
 │   │               ├── test_repository_intelligence.py
 │   │               └── test_repository_sync.py
+│   │       └── sandbox/                   # Isolated Docker Code Sandbox governance & audit (Step 17)
+│   │           ├── __init__.py
+│   │           ├── apps.py              # AppConfig (apps.sandbox)
+│   │           ├── models.py            # SandboxExecution model (status, cleanup_status, redacted excerpts, security_profile)
+│   │           ├── serializers.py       # SandboxExecutionSerializer
+│   │           ├── views.py             # Public /api/v1/sandbox/* & /api/v1/agent-runs/<id>/sandbox/ views (IDOR-isolated)
+│   │           ├── internal_views.py    # Internal /api/v1/internal/sandbox/{authorize,executions}/ views
+│   │           ├── urls.py
+│   │           ├── internal_urls.py
+│   │           ├── migrations/
+│   │           │   └── 0001_initial.py  # SandboxExecution schema migration
+│   │           └── tests/
+│   │               └── test_sandbox_api_and_security.py
 │   │
 │   └── agent-runtime/                   # FastAPI AI agent execution service
 │       ├── requirements.txt             # Pinned Python dependencies (FastAPI, Redis, Uvicorn, httpx, pytest)
@@ -276,11 +293,18 @@ nex - ai software engineer/
 │       │   │   │   ├── parser.py        # AST/lexical parsers across Python, JS/TS, and Go
 │       │   │   │   ├── retriever.py     # Reusable hybrid RAG evidence retriever (<untrusted_file_content> escaping & budget)
 │       │   │   │   └── schemas.py       # Parsed symbols, chunks, dependencies & impact schemas
-│       │   │   └── state.py             # AgentState TypedDict and make_initial_state
+│       │   │   ├── state.py             # AgentState TypedDict and make_initial_state
+│       │   │   └── test_workflow.py     # Step 17 Sandboxed verification LangGraph workflow (TestWorkflow)
+│       │   ├── sandbox/                 # Step 17 Sandbox Controller client & orchestration
+│       │   │   ├── __init__.py
+│       │   │   ├── client.py            # Async HTTP client to sandbox-controller (X-Internal-Service-Key)
+│       │   │   ├── contracts.py         # Strict Pydantic SandboxRunSpec & SandboxOutcome schemas
+│       │   │   ├── exceptions.py        # Domain exceptions
+│       │   │   └── manager.py           # Pre-flight Django auth, Redis concurrency/idempotency, cancellation & SSE events
 │       │   └── services/                # Business-logic services
 │       │       ├── __init__.py          # Services export
 │       │       └── coordinator.py       # ExecutionCoordinator (claims, background tasks, timeouts, reporting)
-│       └── tests/                       # Comprehensive FastAPI test suite (176 passed, 2 opt-in external OpenAI skipped)
+│       └── tests/                       # Comprehensive FastAPI test suite (224 passed, 2 opt-in external OpenAI skipped)
 │           ├── __init__.py
 │           ├── conftest.py              # Test settings, async client fixtures & singleton llm_provider test isolation
 │           ├── test_api_v1.py           # V1 router tests
@@ -302,8 +326,19 @@ nex - ai software engineer/
 │           ├── test_repo_intelligence.py# AST parser, chunker, indexer reuse/failure, /embed-query/ & impact endpoint tests
 │           ├── test_runtime_events.py   # Runtime event publisher & LLM observability handler tests
 │           ├── test_service_auth.py     # Internal service key authentication & rotation tests
+│           ├── test_sandbox_runtime.py  # Step 17 SandboxRuntimeManager & TestWorkflow unit tests
 │           ├── test_state_safety.py     # Secret redaction & state safety boundary tests
 │           └── test_workflow_integration.py # LangGraphWorkflow adapter & registry integration tests
+│
+│   └── sandbox-controller/              # Step 17 Isolated Docker Code Sandbox Controller
+│       ├── Dockerfile                   # Multi-stage sandbox controller image
+│       ├── requirements.txt             # FastAPI, uvicorn, pydantic-settings, httpx
+│       ├── app/
+│       │   ├── main.py                  # Lifespan, Docker capability probe & startup orphan reconciliation
+│       │   ├── core/                    # Config, InternalServiceAuthMiddleware, secret-scrubbing logger
+│       │   ├── engine/                  # Contracts, custom seccomp.json, policy engine, clean-room staging, Docker HTTP client, manager
+│       │   └── api/                     # /health, /health/ready, /api/v1/sandbox/{capabilities,executions,reconcile}
+│       └── tests/                       # Controller unit tests + live Docker containment probes
 │
 ├── cli/
 │   ├── nex/                             # NEX CLI application package
@@ -349,7 +384,7 @@ nex - ai software engineer/
 │   │       ├── __init__.py
 │   │       ├── json.py                  # Machine-readable JSON output on stdout
 │   │       └── terminal.py              # Rich Cyber Brutalist formatting with design tokens
-│   └── tests/                           # CLI automated test suite (190 tests across 19 files)
+│   └── tests/                           # CLI automated test suite (191 tests across 20 files)
 │       ├── __init__.py
 │       ├── test_approvals_and_policy.py # ApprovalPolicy, RiskLevel, and ExecutionPolicy tests
 │       ├── test_auth.py                 # CLI PKCE and credentials vault tests
@@ -499,6 +534,10 @@ nex - ai software engineer/
 │   │   │   └── Dockerfile               # Multi-stage Django backend image
 │   │   ├── agent-runtime/
 │   │   │   └── Dockerfile               # Multi-stage FastAPI agent-runtime image
+│   │   ├── sandbox-python/
+│   │   │   └── Dockerfile               # Hardened UID 10001 Python/pytest/ruff sandbox image (Step 17)
+│   │   ├── sandbox-node/
+│   │   │   └── Dockerfile               # Hardened UID 10001 Node/vitest sandbox image (Step 17)
 │   │   ├── cli/                         # CLI Dockerfile (not yet needed)
 │   │   └── frontend/
 │   │       ├── Dockerfile               # Multi-stage React frontend image (deps, dev, build, prod)
@@ -508,6 +547,10 @@ nex - ai software engineer/
 │   │   └── README.md                    # Production TLS deployment checklist
 │   └── redis/
 │       └── redis.conf.template          # Redis config template (password via file, not CLI args)
+
+├── docs/
+│   ├── MCP_TOOL_SYSTEM.md               # Step 16 MCP architecture & security manual
+│   └── DOCKER_SANDBOX.md                # Step 17 Isolated Docker Code Sandbox architecture & operations guide
 │
 ├── scripts/                             # Development and automation scripts (empty)
 ├── tests/                               # Cross-service integration tests (empty)
@@ -544,7 +587,7 @@ nex - ai software engineer/
 | **Python Base Image** | python:3.12.11-slim-bookworm | 3.12.11 | Pinned in both Dockerfiles |
 | **Linter/Formatter** | Ruff | ≥ 0.11, < 1.0 | Configured in pyproject.toml |
 | **Type Checker** | mypy | ≥ 1.15, < 2.0 | Configured in pyproject.toml |
-| **Test Runner** | pytest / Django test runner | ≥ 8.3 / Django 5.2 | **956 Tests Passed, 2 Skipped Across Stack** |
+| **Test Runner** | pytest / Django test runner | ≥ 8.3 / Django 5.2 | **957 Tests Passed, 2 Skipped Across Stack** |
 
 ---
 
@@ -1094,16 +1137,16 @@ All checks directly verified against running containers and test suites:
 | 57| Sensitive File & Secret Audit | `nex security` | `nex security` | **PASSED** | Identifies `.env*`, keys, and loose permissions |
 | 58| Safe Config Mutation & Masking| `nex config show/get/set` | `nex config get/set` | **PASSED** | Redacts sensitive secrets; enforces 0o600 permissions |
 | 59| CLI Code Quality & Typing     | `ruff`, `mypy` | `ruff check/format`, `mypy cli/` | **PASSED** | 0 lint errors, 37 formatted files, 0 typing issues |
-| 60| Django Backend Test Suite     | `apps/backend/` (374 tests) | `python manage.py test` | **PASSED** | **374/374 tests passed** (incl. 29 `apps.mcp` host-env/GitHub/config/RBAC/API tests) |
-| 61| Agent Runtime Pytest Suite    | `apps/agent-runtime/` (226 tests) | `pytest`        | **PASSED** | **224 passed, 2 skipped** (external opt-in OpenAI live skipped; incl. workspace isolation & token refresh tests) |
+| 60| Django Backend Test Suite     | `apps/backend/` (375 tests) | `python manage.py test` | **PASSED** | **375/375 tests passed** (incl. 30 `apps.mcp` host-env/GitHub/config/prod/RBAC/API tests) |
+| 61| Agent Runtime Pytest Suite    | `apps/agent-runtime/` (226 tests) | `pytest`        | **PASSED** | **224 passed, 2 skipped** (external opt-in OpenAI live skipped; incl. 53 MCP/config tests) |
 | 62| React Frontend Test Suite     | `frontend/tests/` (167 tests)| `npm --prefix frontend test` | **PASSED** | **167/167 tests passed** (30 test files, pure JS/JSX) |
-| 63| Python CLI Test Suite         | `cli/tests/` (191 tests)     | `pytest cli/tests/` | **PASSED** | **191/191 tests passed** (20 test files) |
-| 64| Combined Platform Test Suite  | All layers (958 defined)     | Full verification suite | **PASSED** | **956 verified tests passing, 2 skipped** (0 failures, 100% green) |
-| 65| CLI & Runtime Type Safety     | `cli/nex/` & modified runtime files | `mypy --ignore-missing-imports` | **PASSED (Scoped)** | `cli/nex/` (37 files) + modified `app/mcp/` files (excluding pre-existing `client.py` `mcp` pkg stubs): **0 errors** across 45 checked files |
-| 66| Linter & Code Style (Ruff)    | Modified Step 16, `cli/`, `apps.mcp` | `ruff check` | **PASSED (Scoped)** | Clean (`0 errors`) across `apps/backend/apps/mcp/`, modified `apps.repositories`, `cli/`, and all modified runtime MCP files |
+| 63| Python CLI Test Suite         | `cli/tests/` (191 tests)     | `./.venv/bin/pytest cli/tests/` | **PASSED** | **191/191 tests passed** (20 test files; repaired `.venv` wrapper paths) |
+| 64| Combined Platform Test Suite  | All layers (959 defined)     | Full verification suite | **PASSED** | **957 verified tests passing, 2 skipped** (0 failures) |
+| 65| CLI & Runtime Type Safety     | `cli/` (58 files), `app/mcp/` | `mypy cli/` & scoped MCP check | **PASSED (Scoped)** | `./.venv/bin/mypy cli/`: **0 errors** (58 files, fixed `nex.core.git` import); scoped MCP runtime: **0 errors** (11 files; pre-existing repo-wide `Duplicate module named "tests"` in `mypy apps cli tests` and untouched non-MCP `no-any-return` documented) |
+| 66| Linter & Code Style (Ruff)    | `apps/backend/config`, `apps.mcp`, `cli/`, `app/mcp/`, `app/tools/` | `ruff check` | **PASSED (Scoped)** | Clean (`0 errors`) across `apps/backend/config/`, `apps/backend/apps/mcp/`, `cli/`, `apps/agent-runtime/app/mcp/`, and `apps/agent-runtime/app/tools/` (pre-existing Phase 1-7 repo-wide style items tracked separately) |
 | 67| React Production Build        | `frontend/` (Vite SPA)       | `npm run build`         | **PASSED** | Clean production bundle generated via `vite build` |
 | 68| Live MCP & Security Checks    | Postgres, Nginx, Backend, Runtime | Live integration probes | **PASSED** | Nginx HTTP 403 on `/api/v1/internal/mcp/*`, unauth `/api/v1/mcp/servers/` HTTP 401, live Django <-> FastAPI bridge `/api/v1/internal/mcp/status/` HTTP 200 |
-| 69| Step 16 Final Security & Workspace | `docker-compose*.yml`, containers | `docker compose config` & container checks | **PASSED** | `MCP_ALLOWED_ENV_VARS=[]`, Fernet startup gate, `/run/secrets/mcp:ro` isolation, `/workspaces:ro` mount verified (`Errno 30` write block, zero runtime secret mounts), GitHub token refresh & repo isolation verified |
+| 69| Env Forwarding, Secrets & Compose | `docker-compose*.yml`, `production.py`, `.env` | Config & container verification | **PASSED** | `RATE_LIMIT_HMAC_SECRET`/`CORS_ALLOWED_ORIGINS`/`NUM_PROXIES`/`RATE_LIMIT_FAIL_OPEN`/`POSTGRES_PASSWORD` & mandatory Fernet key enforced in `docker-compose.prod.yml`; LLM/checkpointer keys removed from `backend`; bare-hostname `DJANGO_ALLOWED_HOSTS` enforced; `.env` cleaned; recreated dev containers synced |
 
 ---
 

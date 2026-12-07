@@ -8,9 +8,19 @@ import pytest
 from app.agents.execution import LangGraphWorkflow
 from app.agents.inspect_workflow import InspectWorkflow
 from app.agents.llm_provider import LLMProvider
-from app.agents.state import AgentState, StateSafetyError, make_initial_state, validate_state_safety
+from app.agents.state import (
+    AgentState,
+    StateSafetyError,
+    make_initial_state,
+    validate_state_safety,
+)
 from app.core.config import Settings
-from app.mcp.contracts import MCPPolicyContext, MCPRiskLevel, MCPServerConfig, MCPTransportType
+from app.mcp.contracts import (
+    MCPPolicyContext,
+    MCPRiskLevel,
+    MCPServerConfig,
+    MCPTransportType,
+)
 from app.mcp.manager import MCPConnectionManager
 from app.mcp.policy import MCPPolicyEngine
 from app.mcp.registry import MCPToolRegistry

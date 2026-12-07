@@ -7,7 +7,7 @@ internal event reporting endpoint, and Redis publication resilience.
 
 from __future__ import annotations
 
-import uuid
+from typing import Any
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
@@ -23,7 +23,7 @@ from apps.agent_runs.events import (
     sanitize_event_data,
     validate_event_payload,
 )
-from apps.agent_runs.models import AgentRun, AgentRunEvent
+from apps.agent_runs.models import AgentRun
 from apps.agent_runs.services.events import EventPublishingService
 
 User = get_user_model()

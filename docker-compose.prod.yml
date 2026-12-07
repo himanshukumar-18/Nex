@@ -7,11 +7,14 @@
 # │     a secrets manager. Do NOT use .env files in production.              │
 # │                                                                          │
 # │  Required secrets:                                                        │
-# │    DJANGO_SECRET_KEY       50+ char random string                        │
-# │    POSTGRES_PASSWORD       Strong random password                         │
-# │    DATABASE_URL            postgres://user:pass@postgres:5432/nex         │
-# │    DJANGO_ALLOWED_HOSTS    Comma-separated public hostname(s)             │
-# │    REDIS_PASSWORD          Strong random password                         │
+# │    DJANGO_SECRET_KEY              50+ char random string                   │
+# │    POSTGRES_PASSWORD              Strong random password                   │
+# │    DATABASE_URL                   postgres://user:pass@postgres:5432/nex   │
+# │    DJANGO_ALLOWED_HOSTS           Comma-separated public hostname(s)       │
+# │    REDIS_PASSWORD                 Strong random password                   │
+# │    INTERNAL_SERVICE_SECRET        32+ char random secret                   │
+# │    RATE_LIMIT_HMAC_SECRET         32+ char random secret                   │
+# │    MCP_CREDENTIALS_ENCRYPTION_KEY 32-byte URL-safe base64 Fernet key       │
 # │                                                                          │
 # │  2. Configure TLS termination before accepting public traffic.            │
 # │     See infrastructure/nginx/README.md for the TLS deployment checklist. │
@@ -134,23 +137,25 @@ services:
       # Required — production.py exits with a clear error if missing or insecure.
       DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY is required}
       DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:?DJANGO_ALLOWED_HOSTS is required}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in production}
+      DB_CONN_MAX_AGE: ${DB_CONN_MAX_AGE:-60}
+      DB_CONN_HEALTH_CHECKS: ${DB_CONN_HEALTH_CHECKS:-true}
+      DB_CONNECT_TIMEOUT: ${DB_CONNECT_TIMEOUT:-10}
+      DB_STATEMENT_TIMEOUT_MS: ${DB_STATEMENT_TIMEOUT_MS:-30000}
+      DB_LOCK_TIMEOUT_MS: ${DB_LOCK_TIMEOUT_MS:-10000}
+      DB_IDLE_TRANSACTION_TIMEOUT_MS: ${DB_IDLE_TRANSACTION_TIMEOUT_MS:-60000}
       REDIS_URL: redis://:${REDIS_PASSWORD:?}@redis:6379/0
+      RATE_LIMIT_HMAC_SECRET: ${RATE_LIMIT_HMAC_SECRET:?RATE_LIMIT_HMAC_SECRET is required in production}
+      RATE_LIMIT_FAIL_OPEN: ${RATE_LIMIT_FAIL_OPEN:-true}
+      NUM_PROXIES: ${NUM_PROXIES:-1}
       AGENT_RUNTIME_URL: http://agent-runtime:8001
       INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:?INTERNAL_SERVICE_SECRET is required}
       INTERNAL_SERVICE_SECRET_FALLBACK: ${INTERNAL_SERVICE_SECRET_FALLBACK:-}
-      # LangGraph checkpoint (same nex DB, langgraph_ table prefix)
-      CHECKPOINT_DATABASE_URL: postgres://nex:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-nex}
-      CHECKPOINT_ENABLED: ${CHECKPOINT_ENABLED:-true}
-      # LLM provider configuration
-      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
-      LLM_MODEL_DEFAULT: ${LLM_MODEL_DEFAULT:-gpt-4o-mini}
+      # Embedding metadata shared with pgvector Repository Intelligence (LLM keys stay on agent-runtime only)
       LLM_MODEL_EMBEDDING: ${LLM_MODEL_EMBEDDING:-text-embedding-3-small}
       EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-1536}
-      EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-64}
-      EMBEDDING_MAX_RETRIES: ${EMBEDDING_MAX_RETRIES:-2}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-}
       FIREBASE_CREDENTIALS_PATH: ${FIREBASE_CREDENTIALS_PATH:-/run/secrets/firebase-service-account.json}
       FIREBASE_CREDENTIALS_JSON: ${FIREBASE_CREDENTIALS_JSON:-}
@@ -171,8 +176,13 @@ services:
       MCP_ALLOWED_HOSTS: '${MCP_ALLOWED_HOSTS:-[]}'
       MCP_APPROVAL_TTL_SECONDS: ${MCP_APPROVAL_TTL_SECONDS:-900}
       MCP_SECRETS_DIR: ${MCP_SECRETS_DIR:-/run/secrets/mcp}
-      MCP_CREDENTIALS_ENCRYPTION_KEY: ${MCP_CREDENTIALS_ENCRYPTION_KEY:-}
+      MCP_CREDENTIALS_ENCRYPTION_KEY: ${MCP_CREDENTIALS_ENCRYPTION_KEY:?MCP_CREDENTIALS_ENCRYPTION_KEY is required in production}
       MCP_ALLOWED_ENV_VARS: '${MCP_ALLOWED_ENV_VARS:-[]}'
+      # Step 17 — Code Sandbox Governance (no Docker socket in backend)
+      SANDBOX_ENABLED: ${SANDBOX_ENABLED:-true}
+      SANDBOX_MAX_CONCURRENT_PER_USER: ${SANDBOX_MAX_CONCURRENT_PER_USER:-4}
+      SANDBOX_DEFAULT_TIMEOUT_SECONDS: ${SANDBOX_DEFAULT_TIMEOUT_SECONDS:-60}
+      SANDBOX_MAX_TIMEOUT_SECONDS: ${SANDBOX_MAX_TIMEOUT_SECONDS:-300}
     volumes:
       - ./secrets/firebase-service-account.json:/run/secrets/firebase-service-account.json:ro
       - ./secrets/github-app-private-key.pem:/run/secrets/github-app-private-key.pem:ro
@@ -262,6 +272,14 @@ services:
       MCP_MAX_RESPONSE_BYTES: ${MCP_MAX_RESPONSE_BYTES:-65536}
       MCP_MAX_SCHEMA_BYTES: ${MCP_MAX_SCHEMA_BYTES:-32768}
       NEX_WORKSPACE_ROOT: ${NEX_WORKSPACE_ROOT:-/workspaces}
+      # Step 17 — Code Sandbox Client
+      SANDBOX_ENABLED: ${SANDBOX_ENABLED:-true}
+      SANDBOX_CONTROLLER_URL: http://sandbox-controller:8002
+      SANDBOX_DEFAULT_TIMEOUT_SECONDS: ${SANDBOX_DEFAULT_TIMEOUT_SECONDS:-60}
+      SANDBOX_MAX_TIMEOUT_SECONDS: ${SANDBOX_MAX_TIMEOUT_SECONDS:-300}
+      SANDBOX_DEFAULT_MEMORY_MB: ${SANDBOX_DEFAULT_MEMORY_MB:-512}
+      SANDBOX_DEFAULT_CPU_CORES: ${SANDBOX_DEFAULT_CPU_CORES:-1.0}
+      SANDBOX_DEFAULT_PIDS_LIMIT: ${SANDBOX_DEFAULT_PIDS_LIMIT:-64}
       # Optional built-in adapters remain disabled (unset) until dedicated least-privilege infrastructure is configured:
       # MCP_DATABASE_READONLY_URL: ${MCP_DATABASE_READONLY_URL}
       # MCP_DOCKER_PROXY_URL: ${MCP_DOCKER_PROXY_URL}
@@ -279,6 +297,76 @@ services:
       timeout: 5s
       retries: 5
       start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512m
+        reservations:
+          cpus: "0.25"
+          memory: 128m
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Isolated Sandbox Controller (Step 17 — Production Hardened)
+  #
+  # Dedicated Docker boundary service on internal network ONLY.
+  # Never exposed via Nginx, public network, or host ports.
+  # Connect to an isolated/rootless Docker daemon over SANDBOX_DOCKER_HOST in prod.
+  # ──────────────────────────────────────────────────────────────────────────
+  sandbox-controller:
+    build:
+      context: .
+      dockerfile: apps/sandbox-controller/Dockerfile
+    image: nex-sandbox-controller:prod
+    container_name: nex-sandbox-controller-prod
+    restart: always
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:?INTERNAL_SERVICE_SECRET is required}
+      INTERNAL_SERVICE_SECRET_FALLBACK: ${INTERNAL_SERVICE_SECRET_FALLBACK:-}
+      SANDBOX_ENABLED: ${SANDBOX_ENABLED:-true}
+      SANDBOX_DOCKER_SOCKET: /var/run/docker.sock
+      SANDBOX_DOCKER_HOST: ${SANDBOX_DOCKER_HOST:-}
+      SANDBOX_DOCKER_TLS_VERIFY: ${SANDBOX_DOCKER_TLS_VERIFY:-true}
+      SANDBOX_WORKSPACE_ROOT: ${NEX_WORKSPACE_ROOT:-/workspaces}
+      SANDBOX_STAGING_DIR: /sandbox-staging
+      SANDBOX_STAGING_VOLUME: nex_sandbox_staging_prod
+      SANDBOX_PYTHON_IMAGE: ${SANDBOX_PYTHON_IMAGE:-nex-sandbox-python:dev}
+      SANDBOX_NODE_IMAGE: ${SANDBOX_NODE_IMAGE:-nex-sandbox-node:dev}
+      SANDBOX_REQUIRE_IMAGE_DIGEST: ${SANDBOX_REQUIRE_IMAGE_DIGEST:-false}
+      SANDBOX_REQUIRE_SECCOMP: ${SANDBOX_REQUIRE_SECCOMP:-true}
+      SANDBOX_REQUIRE_APPARMOR: ${SANDBOX_REQUIRE_APPARMOR:-false}
+      SANDBOX_REQUIRE_ROOTLESS: ${SANDBOX_REQUIRE_ROOTLESS:-false}
+      SANDBOX_ALLOW_NETWORK_EGRESS: "false"
+      SANDBOX_DEFAULT_TIMEOUT_SECONDS: ${SANDBOX_DEFAULT_TIMEOUT_SECONDS:-60}
+      SANDBOX_MAX_TIMEOUT_SECONDS: ${SANDBOX_MAX_TIMEOUT_SECONDS:-300}
+      SANDBOX_DEFAULT_MEMORY_MB: ${SANDBOX_DEFAULT_MEMORY_MB:-512}
+      SANDBOX_MAX_MEMORY_MB: ${SANDBOX_MAX_MEMORY_MB:-2048}
+      SANDBOX_DEFAULT_CPU_CORES: ${SANDBOX_DEFAULT_CPU_CORES:-1.0}
+      SANDBOX_MAX_CPU_CORES: ${SANDBOX_MAX_CPU_CORES:-2.0}
+      SANDBOX_DEFAULT_PIDS_LIMIT: ${SANDBOX_DEFAULT_PIDS_LIMIT:-64}
+      SANDBOX_MAX_PIDS_LIMIT: ${SANDBOX_MAX_PIDS_LIMIT:-128}
+      SANDBOX_ENV_ALLOWLIST: '${SANDBOX_ENV_ALLOWLIST:-[]}'
+    volumes:
+      - ${NEX_HOST_WORKSPACE_DIR:-./workspaces}:/workspaces:ro
+      - sandbox_staging_prod:/sandbox-staging
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8002/health')\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -385,6 +473,9 @@ volumes:
   postgres_data:
     driver: local
   redis_data:
+    driver: local
+  sandbox_staging_prod:
+    name: nex_sandbox_staging_prod
     driver: local
 
 # ────────────────────────────────────────────────────────────────────────────

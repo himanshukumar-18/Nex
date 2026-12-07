@@ -20,8 +20,10 @@ urlpatterns: list = [
     path("repositories/", include("apps.repositories.urls", namespace="repositories")),
     path("agent-runs/", include("apps.agent_runs.urls", namespace="agent_runs")),
     path("mcp/", include("apps.mcp.urls", namespace="mcp")),
+    path("sandbox/", include("apps.sandbox.urls", namespace="sandbox")),
     path("internal/agent-runs/", include("apps.agent_runs.internal_urls", namespace="internal_agent_runs")),
     path("internal/repositories/", include("apps.repositories.internal_urls", namespace="internal_repositories")),
     path("internal/mcp/", include("apps.mcp.internal_urls", namespace="internal_mcp")),
+    path("internal/sandbox/", include("apps.sandbox.internal_urls", namespace="internal_sandbox")),
 ]
 

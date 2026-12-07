@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import pytest
 from app.core.config import Settings
-from app.mcp.contracts import MCPServerConfig, MCPRiskLevel, MCPTransportType
+from app.mcp.contracts import MCPRiskLevel, MCPServerConfig, MCPTransportType
 from app.mcp.exceptions import MCPSchemaValidationError, MCPToolNotFoundError
 from app.mcp.manager import MCPConnectionManager
 from app.mcp.registry import MCPToolRegistry

@@ -18,11 +18,11 @@ import sqlite3
 from typing import Any
 from urllib.parse import urlparse
 
-from mcp.server.fastmcp import FastMCP
-
 from app.core.config import Settings
 from app.core.config import settings as global_settings
 from app.mcp.security import scrub_secrets_from_text
+
+from mcp.server.fastmcp import FastMCP
 
 _SQL_LINE_COMMENT_RE = re.compile(r"--[^\n]*")
 _SQL_BLOCK_COMMENT_RE = re.compile(r"/\*[\s\S]*?\*/")

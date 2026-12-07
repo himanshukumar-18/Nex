@@ -77,10 +77,16 @@ services:
     environment:
       DJANGO_SETTINGS_MODULE: config.settings.development
       DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?DJANGO_SECRET_KEY is required}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
       # DATABASE_URL is constructed from the individual POSTGRES_* variables so
       # they cannot silently disagree with each other.
       DATABASE_URL: postgres://${POSTGRES_USER:-nex}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-nex}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       REDIS_URL: redis://redis:6379/0
+      RATE_LIMIT_HMAC_SECRET: ${RATE_LIMIT_HMAC_SECRET:-nex-rate-limit-dev-change-me}
+      RATE_LIMIT_FAIL_OPEN: ${RATE_LIMIT_FAIL_OPEN:-true}
+      NUM_PROXIES: ${NUM_PROXIES:-1}
       AGENT_RUNTIME_URL: http://agent-runtime:8001
       INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-change-me-internal-service-secret-development}
       INTERNAL_SERVICE_SECRET_FALLBACK: ${INTERNAL_SERVICE_SECRET_FALLBACK:-}
@@ -108,6 +114,11 @@ services:
       MCP_SECRETS_DIR: ${MCP_SECRETS_DIR:-/run/secrets/mcp}
       MCP_CREDENTIALS_ENCRYPTION_KEY: ${MCP_CREDENTIALS_ENCRYPTION_KEY:-}
       MCP_ALLOWED_ENV_VARS: '${MCP_ALLOWED_ENV_VARS:-[]}'
+      # Step 17 — Code Sandbox Governance (no Docker socket / daemon access in Django)
+      SANDBOX_ENABLED: ${SANDBOX_ENABLED:-true}
+      SANDBOX_MAX_CONCURRENT_PER_USER: ${SANDBOX_MAX_CONCURRENT_PER_USER:-4}
+      SANDBOX_DEFAULT_TIMEOUT_SECONDS: ${SANDBOX_DEFAULT_TIMEOUT_SECONDS:-60}
+      SANDBOX_MAX_TIMEOUT_SECONDS: ${SANDBOX_MAX_TIMEOUT_SECONDS:-300}
     volumes:
       - ./apps/backend:/app
       - ./secrets/firebase-service-account.json:/run/secrets/firebase-service-account.json:ro
@@ -189,6 +200,14 @@ services:
       MCP_MAX_RESPONSE_BYTES: ${MCP_MAX_RESPONSE_BYTES:-65536}
       MCP_MAX_SCHEMA_BYTES: ${MCP_MAX_SCHEMA_BYTES:-32768}
       NEX_WORKSPACE_ROOT: ${NEX_WORKSPACE_ROOT:-/workspaces}
+      # Step 17 — Code Sandbox Client (calls isolated sandbox-controller; zero Docker socket here)
+      SANDBOX_ENABLED: ${SANDBOX_ENABLED:-true}
+      SANDBOX_CONTROLLER_URL: http://sandbox-controller:8002
+      SANDBOX_DEFAULT_TIMEOUT_SECONDS: ${SANDBOX_DEFAULT_TIMEOUT_SECONDS:-60}
+      SANDBOX_MAX_TIMEOUT_SECONDS: ${SANDBOX_MAX_TIMEOUT_SECONDS:-300}
+      SANDBOX_DEFAULT_MEMORY_MB: ${SANDBOX_DEFAULT_MEMORY_MB:-512}
+      SANDBOX_DEFAULT_CPU_CORES: ${SANDBOX_DEFAULT_CPU_CORES:-1.0}
+      SANDBOX_DEFAULT_PIDS_LIMIT: ${SANDBOX_DEFAULT_PIDS_LIMIT:-64}
       # Optional built-in adapters remain disabled (unset) until dedicated least-privilege infrastructure is configured:
       # MCP_DATABASE_READONLY_URL: ${MCP_DATABASE_READONLY_URL}
       # MCP_DOCKER_PROXY_URL: ${MCP_DOCKER_PROXY_URL}
@@ -200,6 +219,8 @@ services:
         condition: service_healthy
       postgres:
         condition: service_healthy
+      sandbox-controller:
+        condition: service_started
     networks:
       - internal
       - egress
@@ -211,6 +232,70 @@ services:
       start_period: 20s
     # Agent runtime is NOT exposed to the host and NOT proxied by Nginx.
     # Django backend is the sole external API gateway.
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # Isolated Sandbox Controller (Step 17)
+  #
+  # Sole component authorized to interact with the Docker daemon.
+  # Never exposed via Nginx or host ports; reachable only on `internal`.
+  # ──────────────────────────────────────────────────────────────────────────
+  sandbox-controller:
+    build:
+      context: .
+      dockerfile: apps/sandbox-controller/Dockerfile
+    image: nex-sandbox-controller:dev
+    container_name: nex-sandbox-controller
+    restart: unless-stopped
+    # Local Docker socket /var/run/docker.sock is 0:0 0660 inside Docker Desktop Linux VM;
+    # keep capabilities strictly minimized and drop network egress completely.
+    user: "0:0"
+    environment:
+      APP_ENV: development
+      APP_DEBUG: "false"
+      INTERNAL_SERVICE_SECRET: ${INTERNAL_SERVICE_SECRET:-change-me-internal-service-secret-development}
+      INTERNAL_SERVICE_SECRET_FALLBACK: ${INTERNAL_SERVICE_SECRET_FALLBACK:-}
+      SANDBOX_ENABLED: ${SANDBOX_ENABLED:-true}
+      SANDBOX_DOCKER_SOCKET: /var/run/docker.sock
+      SANDBOX_WORKSPACE_ROOT: ${NEX_WORKSPACE_ROOT:-/workspaces}
+      SANDBOX_STAGING_DIR: /sandbox-staging
+      SANDBOX_STAGING_VOLUME: nex_sandbox_staging
+      SANDBOX_PYTHON_IMAGE: ${SANDBOX_PYTHON_IMAGE:-nex-sandbox-python:dev}
+      SANDBOX_NODE_IMAGE: ${SANDBOX_NODE_IMAGE:-nex-sandbox-node:dev}
+      SANDBOX_REQUIRE_IMAGE_DIGEST: ${SANDBOX_REQUIRE_IMAGE_DIGEST:-false}
+      SANDBOX_REQUIRE_SECCOMP: ${SANDBOX_REQUIRE_SECCOMP:-true}
+      SANDBOX_REQUIRE_APPARMOR: ${SANDBOX_REQUIRE_APPARMOR:-false}
+      SANDBOX_REQUIRE_ROOTLESS: ${SANDBOX_REQUIRE_ROOTLESS:-false}
+      SANDBOX_ALLOW_NETWORK_EGRESS: "false"
+      SANDBOX_DEFAULT_TIMEOUT_SECONDS: ${SANDBOX_DEFAULT_TIMEOUT_SECONDS:-60}
+      SANDBOX_MAX_TIMEOUT_SECONDS: ${SANDBOX_MAX_TIMEOUT_SECONDS:-300}
+      SANDBOX_DEFAULT_MEMORY_MB: ${SANDBOX_DEFAULT_MEMORY_MB:-512}
+      SANDBOX_MAX_MEMORY_MB: ${SANDBOX_MAX_MEMORY_MB:-2048}
+      SANDBOX_DEFAULT_CPU_CORES: ${SANDBOX_DEFAULT_CPU_CORES:-1.0}
+      SANDBOX_MAX_CPU_CORES: ${SANDBOX_MAX_CPU_CORES:-2.0}
+      SANDBOX_DEFAULT_PIDS_LIMIT: ${SANDBOX_DEFAULT_PIDS_LIMIT:-64}
+      SANDBOX_MAX_PIDS_LIMIT: ${SANDBOX_MAX_PIDS_LIMIT:-128}
+      SANDBOX_ENV_ALLOWLIST: '${SANDBOX_ENV_ALLOWLIST:-[]}'
+    volumes:
+      - ./apps/sandbox-controller:/app
+      - ./workspaces:/workspaces:ro
+      - sandbox_staging:/sandbox-staging
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8002/health')\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
 
   # ──────────────────────────────────────────────────────────────────────────
   # Nginx reverse proxy
@@ -278,6 +363,9 @@ volumes:
   postgres_data:
     driver: local
   redis_data:
+    driver: local
+  sandbox_staging:
+    name: nex_sandbox_staging
     driver: local
 
 # ────────────────────────────────────────────────────────────────────────────

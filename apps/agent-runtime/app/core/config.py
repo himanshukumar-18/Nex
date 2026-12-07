@@ -220,6 +220,17 @@ class Settings(BaseSettings):
     mcp_browser_allowed_domains: Annotated[list[str], NoDecode] = []
     nex_workspace_root: str = "/workspaces"
 
+    # ---------------------------------------------------------------------------
+    # Step 17 — Isolated Docker Code Sandbox Client Configuration
+    # ---------------------------------------------------------------------------
+    sandbox_enabled: bool = True
+    sandbox_controller_url: str = "http://sandbox-controller:8002"
+    sandbox_default_timeout_seconds: int = 60
+    sandbox_max_timeout_seconds: int = 300
+    sandbox_default_memory_mb: int = 512
+    sandbox_default_cpu_cores: float = 1.0
+    sandbox_default_pids_limit: int = 64
+
     @field_validator("internal_service_secret")
     @classmethod
     def validate_service_secret(cls, v: str) -> str:
@@ -228,7 +239,7 @@ class Settings(BaseSettings):
             raise ValueError("internal_service_secret cannot be empty")
         return v
 
-    @field_validator("backend_url")
+    @field_validator("backend_url", "sandbox_controller_url")
     @classmethod
     def validate_backend_url(cls, v: str) -> str:
         v = v.strip()

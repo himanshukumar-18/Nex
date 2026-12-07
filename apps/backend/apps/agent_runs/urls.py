@@ -21,6 +21,7 @@ from apps.agent_runs.views import (
     AgentRunStreamTicketView,
     AgentRunTelemetryView,
 )
+from apps.sandbox.views import AgentRunSandboxListView
 
 app_name = "agent_runs"
 
@@ -43,6 +44,8 @@ urlpatterns = [
     path("<uuid:id>/events/", AgentRunEventsListView.as_view(), name="agent-run-events-list"),
     # Aggregated execution telemetry
     path("<uuid:id>/telemetry/", AgentRunTelemetryView.as_view(), name="agent-run-telemetry"),
+    # Isolated code sandbox executions associated with this run
+    path("<uuid:id>/sandbox/", AgentRunSandboxListView.as_view(), name="agent-run-sandbox"),
     # Single-use browser SSE ticket
     path("<uuid:id>/events/ticket/", AgentRunStreamTicketView.as_view(), name="agent-run-stream-ticket"),
     # Real-time SSE event stream

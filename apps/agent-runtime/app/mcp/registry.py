@@ -252,7 +252,7 @@ class MCPToolRegistry:
     def validate_arguments(self, namespaced_name: str, arguments: Any) -> dict[str, Any]:
         """Validate invocation arguments against the registered tool's JSON Schema."""
         tool = self.get_tool(namespaced_name, require_available=True)
-        return validate_tool_arguments(arguments, tool.input_schema)
+        return dict(validate_tool_arguments(arguments, tool.input_schema))
 
     def format_tool_metadata_for_llm(self, tool: MCPToolDefinition) -> str:
         """Wrap untrusted external tool description inside explicit boundary tags."""

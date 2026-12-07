@@ -6,7 +6,6 @@ Never use these settings in production.
 """
 
 from .base import *  # noqa: F401, F403
-from .base import env
 
 # ---------------------------------------------------------------------------
 # Security — relaxed for local development only

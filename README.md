@@ -2,7 +2,7 @@
 
 NEX is a proprietary, full-stack AI software engineering platform that helps developers understand, modify, test, review, and ship code through intelligent automation.
 
-> **Project status: Step 16 MCP Tool System Implemented & Audited (Hardening Follow-Ups Tracked).** NEX operates as a **Model Context Protocol (MCP) Host & Client platform** built on top of Django, FastAPI, LangGraph, PostgreSQL + pgvector, Redis, Python CLI, and React. Capabilities implemented and tested include: official Python `mcp` client with Streamable HTTP, admin-only controlled STDIO, and in-memory internal adapters; SSRF protection, secret-ref isolation (`secret_file` under isolated `/run/secrets/mcp:ro`, reused GitHub App tokens, strict Fernet encryption); dynamic schema-validated tool registry with SHA-256 fingerprint tamper invalidation; centralized policy engine enforcing RBAC, repository/run isolation, per-run budgets, loop guards, and single-use human approvals; LangGraph `StructuredTool` & `MCPToolExecutionNode` pause/resume bridge (read-only evidence active in `InspectWorkflow`; interactive approval loop verified in graph tests); built-in adapters (`github` & `filesystem` protocol-tested with Compose workspace and repository-scoping caveats; `browser` opt-in allowlisted; `database` & `docker` disabled by default); Django `/api/v1/mcp/*` & internal `/api/v1/internal/mcp/*` APIs; CLI `nex mcp`; and React `/mcp` governance UI plus `ApprovalsPage` & `RunDetailPage` approval controls. See [docs/MCP_TOOL_SYSTEM.md](docs/MCP_TOOL_SYSTEM.md) for current readiness and caveats.
+> **Project status: Step 16 MCP Tool System Hardened & Verified (Local Dev Synced; Production Infra Checklist Documented).** NEX operates as a **Model Context Protocol (MCP) Host & Client platform** built on top of Django, FastAPI, LangGraph, PostgreSQL + pgvector, Redis, Python CLI, and React. Capabilities implemented and tested include: official Python `mcp` client with Streamable HTTP, admin-only controlled STDIO, and in-memory internal adapters; SSRF protection, secret-ref isolation (`secret_file` under isolated `/run/secrets/mcp:ro`, auto-refreshing GitHub App installation tokens, mandatory production Fernet encryption, admin-gated `MCP_ALLOWED_ENV_VARS=[]` with platform-secret blocklist); dynamic schema-validated tool registry with SHA-256 fingerprint tamper invalidation; centralized policy engine enforcing RBAC, per-`(user, repository, run)` isolation, UUID-scoped read-only workspaces (`/workspaces:ro`), per-run budgets, loop guards, and single-use human approvals; LangGraph `StructuredTool` & `MCPToolExecutionNode` pause/resume bridge (read-only evidence active in `InspectWorkflow`; interactive approval loop verified in graph tests); built-in adapters (`github` & `filesystem` repository-isolated; `browser` opt-in allowlisted; `database` & `docker` disabled by default); Django `/api/v1/mcp/*` & internal `/api/v1/internal/mcp/*` APIs; CLI `nex mcp`; and React `/mcp` governance UI plus `ApprovalsPage` & `RunDetailPage` approval controls. See [docs/MCP_TOOL_SYSTEM.md](docs/MCP_TOOL_SYSTEM.md) for current readiness and operational boundaries.
 
 ---
 
@@ -66,7 +66,7 @@ NEX is a proprietary, full-stack AI software engineering platform that helps dev
 - **Distributed Rate Limiting**: Redis-backed sliding-window counter using atomic Lua scripts (O(1) memory, privacy-masked client identifiers, configurable fail-open policy).
 - **Centralized Exception Handling & Tracing**: All API errors conform to a unified JSON envelope (`error`, `message`, `detail`), and every request is tracked across workers with a UUID4 `X-Correlation-Id`.
 - **Repository Intelligence & Hybrid RAG Retrieval (Step 14 & Step 15)**: AST/lexical parsing (`Python`, `JS/TS`, `Go`), dependency graph resolution with Tarjan cycle detection, persistent PostgreSQL + pgvector indexing (`RepositoryIndex`, `IndexedFile`, `CodeSymbol`, `CodeDependency`, `CodeChunk`), chunk-hash embedding reuse & backfill, pgvector cosine similarity + PostgreSQL FTS (`GinIndex`) fused via Reciprocal Rank Fusion (`RRF k=60`), explicit degradation reporting, and bounded `<untrusted_file_content>` RAG context injection into LangGraph `InspectWorkflow`.
-- **Automated Test Coverage**: **872 verified tests passing across the stack** (345 Django backend + 176 FastAPI agent-runtime [2 opt-in live OpenAI skipped] + 190 Python CLI + 161 React frontend tests), plus live PostgreSQL pgvector HNSW/GIN + Nginx internal block + backend-runtime integration verified.
+- **Automated Test Coverage**: **957 verified tests passing across the stack (2 opt-in external OpenAI live tests skipped)** (375 Django backend + 224 FastAPI agent-runtime [2 skipped] + 191 Python CLI + 167 React frontend tests), plus live PostgreSQL pgvector HNSW/GIN + Nginx internal block + backend-runtime integration verified.
 
 See [DIRECTORY.md](DIRECTORY.md) for detailed architecture, security decisions, and verification records.
 
@@ -251,7 +251,7 @@ The `nex` executable is installed via standard Python packaging (`pyproject.toml
 ./.venv/bin/nex pr list [--state open|all]       # List repository pull requests with status badges
 ./.venv/bin/nex pr view <number> [--sync]        # Inspect PR details and sync live GitHub status
 
-# Run CLI automated unit and integration test suite (190 tests)
+# Run CLI automated unit and integration test suite (191 tests)
 ./.venv/bin/pytest cli/tests/
 
 # Run CLI linting and type checking
@@ -334,7 +334,8 @@ docker compose logs -f backend
 
 ### MCP Tool System Configuration & Security Hardening (Step 16)
 
-- **Compose Forwarding & Ownership**: Both `docker-compose.yml` and `docker-compose.prod.yml` forward runtime MCP execution budgets (`MCP_MAX_*`, `MCP_BROWSER_ALLOWED_DOMAINS`, `NEX_WORKSPACE_ROOT`) to `agent-runtime` and governance/secret variables (`MCP_APPROVAL_TTL_SECONDS`, `MCP_SECRETS_DIR`, `MCP_CREDENTIALS_ENCRYPTION_KEY`, `MCP_ALLOWED_ENV_VARS`) to `backend`, while keeping shared policy flags (`MCP_ENABLED`, `MCP_ALLOW_STDIO`, `MCP_STDIO_ALLOWED_COMMANDS`, `MCP_REQUIRE_HTTPS`, `MCP_ALLOW_LOCALHOST`, `MCP_ALLOWED_HOSTS`) synchronized.
+- **Compose Forwarding & Least-Privilege Ownership**: Both `docker-compose.yml` and `docker-compose.prod.yml` forward runtime MCP execution budgets (`MCP_MAX_*`, `MCP_BROWSER_ALLOWED_DOMAINS`, `NEX_WORKSPACE_ROOT`) and LLM/checkpointer credentials (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `CHECKPOINT_DATABASE_URL`, `LLM_PROVIDER`) strictly to `agent-runtime`, while forwarding rate-limiter/CORS/host security settings (`RATE_LIMIT_HMAC_SECRET`, `RATE_LIMIT_FAIL_OPEN`, `NUM_PROXIES`, `DJANGO_ALLOWED_HOSTS`, `CORS_ALLOWED_ORIGINS`) and MCP governance/secret variables (`MCP_APPROVAL_TTL_SECONDS`, `MCP_SECRETS_DIR`, `MCP_CREDENTIALS_ENCRYPTION_KEY`, `MCP_ALLOWED_ENV_VARS`) to `backend` (and keeping shared policy flags synchronized).
+- **Production Startup Gates (`production.py`)**: Refuses startup if `DJANGO_SECRET_KEY` (< 50 chars/placeholder), `RATE_LIMIT_HMAC_SECRET` (< 32 chars/placeholder), `INTERNAL_SERVICE_SECRET` (< 32 chars/placeholder), `DATABASE_URL` (missing/placeholder password), `DJANGO_ALLOWED_HOSTS` (empty, wildcard `*`, or URL scheme/path), `CORS_ALLOWED_ORIGINS` (defaults empty `[]` with zero localhost fallback; rejects wildcards/paths), or `MCP_CREDENTIALS_ENCRYPTION_KEY` (mandatory canonical 32-byte URL-safe base64 Fernet key) are missing or invalid.
 - **Host Env Var Hardening**: `bearer_env`, `header_env`, and STDIO `env_var_mappings` are restricted strictly to `admin` users, always reject platform secrets (`DJANGO_SECRET_KEY`, `INTERNAL_SERVICE_SECRET`, `DATABASE_URL`, `OPENAI_API_KEY`, etc.), and require explicit inclusion in `MCP_ALLOWED_ENV_VARS` (`[]` default) at both registration and runtime resolution.
 - **GitHub Repository Isolation & Token Refresh**: Built-in `github` adapter tools bind to verified `(user_id, repository_id, run_id)` sessions, mandate `run_id` + `user_id` on `source=mcp` repository intelligence lookups, and automatically refresh short-lived GitHub App installation tokens on expiry or HTTP `401`.
 - **Read-Only Repository Workspaces**: `./workspaces` (`${NEX_HOST_WORKSPACE_DIR:-./workspaces}` in prod) is bind-mounted read-only (`:ro`) at `/workspaces` inside `agent-runtime` only. Built-in `filesystem` tools resolve `<NEX_WORKSPACE_ROOT>/<repository_uuid>` strictly from authorized policy scope, forbid custom `working_dir` overrides, and treat host checkout provisioning as external (future writable workflows will require a dedicated disposable sandbox).
@@ -432,10 +433,14 @@ Protected by mutual shared secret (`X-Internal-Service-Key`):
 | Variable | Description |
 |---|---|
 | `DJANGO_SECRET_KEY` | 50+ character random key |
-| `DJANGO_ALLOWED_HOSTS` | Comma-separated public domain(s) |
+| `DJANGO_ALLOWED_HOSTS` | Comma-separated public bare hostname(s) (no schemes, paths, or `*`) |
+| `CORS_ALLOWED_ORIGINS` | Optional comma-separated `https://` browser origin(s) (defaults empty `[]`) |
 | `DATABASE_URL` | `postgres://user:pass@postgres:5432/nex` |
 | `POSTGRES_PASSWORD` | Strong random password |
 | `REDIS_PASSWORD` | Strong random password |
+| `RATE_LIMIT_HMAC_SECRET` | Dedicated 32+ character random HMAC key |
+| `INTERNAL_SERVICE_SECRET` | Dedicated 32+ character random inter-service key |
+| `MCP_CREDENTIALS_ENCRYPTION_KEY` | Canonical 32-byte URL-safe base64 Fernet key |
 
 ### Deploy production stack
 
@@ -504,19 +509,34 @@ NEX supports dual-key rotation for internal service authentication between the D
 | Django Backend | `/health/ready/` | HTTP GET | None | `{"status":"ready","database":"connected"}` | Readiness |
 | Agent Runtime | `/health` | HTTP GET | None | `{"status":"ok","service":"agent-runtime"}` | Liveness |
 | Agent Runtime | `/health/ready` | HTTP GET | `X-Internal-Service-Key` | `{"status":"ready","service":"agent-runtime","components":{"redis":"ok","backend":"ok"}}` | Readiness |
+| Sandbox Controller | `/health` | HTTP GET | None | `{"status":"alive","service":"sandbox-controller"}` | Liveness |
+| Sandbox Controller | `/health/ready` | HTTP GET | None | `{"status":"ready","capabilities":{...}}` | Readiness |
 | React Frontend | `/` | HTTP GET | None | HTTP 200 (HTML) | Liveness |
+
+---
+
+### Isolated Docker Code Sandbox (Step 17)
+
+Untrusted repository verification runs execute strictly inside disposable, hardened containers orchestrated by `apps/sandbox-controller/` (`SandboxExecutionManager`), isolated from `nex-backend`, `nex-agent-runtime`, PostgreSQL, Redis, and Nginx:
+
+- **Socket & Network Segregation**: Only `sandbox-controller` talks to the Docker Engine API (internal network only; no host ports, no Nginx route, no Docker socket in Django or FastAPI).
+- **Kernel & Container Hardening**: Enforces UID/GID `10001:10001`, `cap_drop: ["ALL"]`, `no-new-privileges:true`, custom allowlist `seccomp.json`, `read_only` rootfs, `noexec,nosuid,nodev` bounded `/tmp`, `network_mode="none"`, `PidsLimit`, memory/CPU/ulimits, and empty-by-default `SANDBOX_ENV_ALLOWLIST`.
+- **Clean-Room Workspace Staging**: Strips `.git/`, `.env*`, `*.pem`, `*.key`, `secrets/`, and symlinks before mounting per-execution volume subpaths (`:ro` by default).
+- **Platform Capabilities**: Probes host Docker `SecurityOptions` cleanly (Seccomp + cgroupns enforced on macOS Docker Desktop and Linux; AppArmor/Rootless configurable as fail-closed `SANDBOX_REQUIRE_*` gates for hardened Linux hosts). See [docs/DOCKER_SANDBOX.md](docs/DOCKER_SANDBOX.md) for architecture and production operations.
 
 ---
 
 ## Project Structure
 
 ```
-apps/backend/       Django REST API service (Core foundation, abstract models, AgentRuntimeClient, health probes)
-apps/agent-runtime/ FastAPI agent runtime (Internal AI execution, service auth, Redis DB 1, dynamic 413 limits)
-cli/                NEX command-line interface (Typer, Rich, HTTPX, Pydantic, POSIX exit codes)
-frontend/           React web application (Cyber Brutalist, Redux Toolkit, containerized)
-packages/           Shared library code
-infrastructure/     Dockerfiles (backend, agent-runtime, frontend), Nginx proxy, Redis template
+apps/backend/           Django REST API service (Core foundation, abstract models, AgentRuntimeClient, MCP, Sandbox governance)
+apps/agent-runtime/     FastAPI agent runtime (Internal AI execution, LangGraph Inspect & Test workflows, MCP & Sandbox clients)
+apps/sandbox-controller/ Dedicated internal Docker Code Sandbox controller (isolated disposable container lifecycle)
+cli/                    NEX command-line interface (Typer, Rich, HTTPX, Pydantic, POSIX exit codes)
+frontend/               React web application (Cyber Brutalist, Redux Toolkit, containerized)
+docs/                   Architecture & security manuals (MCP_TOOL_SYSTEM.md, DOCKER_SANDBOX.md)
+packages/               Shared library code
+infrastructure/         Dockerfiles (backend, agent-runtime, frontend, sandbox-python, sandbox-node), Nginx proxy, Redis template
 scripts/            Development automation scripts
 tests/              Cross-service test suites
 workspaces/         Read-only repository workspace root mounted at /workspaces in agent-runtime

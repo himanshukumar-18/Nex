@@ -91,7 +91,7 @@ def _resolve_repo(
 
     # 2. Local git remote match
     try:
-        from nex.git.operations import get_remotes  # type: ignore[import-untyped]
+        from nex.core.git import get_remotes
         remotes = get_remotes(root)
         if remotes:
             origin = next((r for r in remotes if r.name == "origin"), remotes[0])

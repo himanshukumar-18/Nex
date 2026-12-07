@@ -56,6 +56,18 @@ MCP_POLICY_DENIED = "mcp.policy.denied"
 MCP_APPROVAL_REQUESTED = "mcp.approval.requested"
 MCP_APPROVAL_RESOLVED = "mcp.approval.resolved"
 
+# Isolated Docker code sandbox lifecycle (Step 17)
+SANDBOX_QUEUED = "sandbox.queued"
+SANDBOX_CREATING = "sandbox.creating"
+SANDBOX_STARTED = "sandbox.started"
+SANDBOX_COMPLETED = "sandbox.completed"
+SANDBOX_FAILED = "sandbox.failed"
+SANDBOX_TIMED_OUT = "sandbox.timed_out"
+SANDBOX_CANCELLED = "sandbox.cancelled"
+SANDBOX_CLEANED = "sandbox.cleaned"
+SANDBOX_CLEANUP_FAILED = "sandbox.cleanup_failed"
+SANDBOX_DENIED = "sandbox.denied"
+
 # LLM activity
 LLM_REQUEST_STARTED = "llm.request.started"
 LLM_REQUEST_COMPLETED = "llm.request.completed"
@@ -119,6 +131,16 @@ CATALOG_EVENTS: frozenset[str] = frozenset(
         MCP_POLICY_DENIED,
         MCP_APPROVAL_REQUESTED,
         MCP_APPROVAL_RESOLVED,
+        SANDBOX_QUEUED,
+        SANDBOX_CREATING,
+        SANDBOX_STARTED,
+        SANDBOX_COMPLETED,
+        SANDBOX_FAILED,
+        SANDBOX_TIMED_OUT,
+        SANDBOX_CANCELLED,
+        SANDBOX_CLEANED,
+        SANDBOX_CLEANUP_FAILED,
+        SANDBOX_DENIED,
         LLM_REQUEST_STARTED,
         LLM_REQUEST_COMPLETED,
         LLM_REQUEST_FAILED,

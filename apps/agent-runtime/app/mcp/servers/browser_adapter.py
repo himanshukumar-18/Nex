@@ -56,7 +56,7 @@ def validate_browser_url(
         raise MCPTransportSecurityError(
             f"Domain '{hostname}' is not in the configured mcp_browser_allowed_domains allowlist."
         )
-    return validated
+    return str(validated)
 
 
 def _extract_safe_page_summary(raw_html: str) -> tuple[str, str]:

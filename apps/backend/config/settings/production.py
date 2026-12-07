@@ -42,11 +42,21 @@ See infrastructure/nginx/README.md for the TLS deployment checklist.
 
 import base64 as _base64
 import sys
+from urllib.parse import urlparse as _urlparse
 
 from cryptography.fernet import Fernet as _Fernet
 
 from .base import *  # noqa: F401, F403
-from .base import env
+from .base import (
+    DATABASES,
+    env,
+)
+from .base import (
+    MCP_CREDENTIALS_ENCRYPTION_KEY as _mcp_encryption_key,
+)
+from .base import (
+    SECRET_KEY as _secret_key,
+)
 
 # ---------------------------------------------------------------------------
 # Security — strict production settings
@@ -63,15 +73,64 @@ if not _raw_hosts:
     )
     sys.exit(1)
 
-ALLOWED_HOSTS = [h.strip() for h in _raw_hosts.split(",") if h.strip()]
+_parsed_hosts = [h.strip() for h in _raw_hosts.split(",") if h.strip()]
+if not _parsed_hosts:
+    print(  # noqa: T201
+        "FATAL: DJANGO_ALLOWED_HOSTS must contain at least one hostname.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+for _host in _parsed_hosts:
+    if (
+        _host == "*"
+        or "://" in _host
+        or "/" in _host
+        or "?" in _host
+        or "#" in _host
+        or any(_ch.isspace() for _ch in _host)
+    ):
+        print(  # noqa: T201
+            "FATAL: DJANGO_ALLOWED_HOSTS entries must be bare hostnames (no schemes, paths, or wildcards).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+ALLOWED_HOSTS = _parsed_hosts
+
+# In production, never inherit local development localhost CORS defaults from base.py.
+_raw_cors_origins = env.list("CORS_ALLOWED_ORIGINS", default=[])
+CORS_ALLOWED_ORIGINS = [str(o).strip() for o in _raw_cors_origins if str(o).strip()]
+for _origin in CORS_ALLOWED_ORIGINS:
+    _parsed_origin = _urlparse(_origin)
+    if (
+        _origin == "*"
+        or _parsed_origin.scheme not in ("http", "https")
+        or not _parsed_origin.netloc
+        or _parsed_origin.path not in ("", "/")
+        or bool(_parsed_origin.query)
+        or bool(_parsed_origin.fragment)
+    ):
+        print(  # noqa: T201
+            "FATAL: CORS_ALLOWED_ORIGINS entries must be valid http(s)://host[:port] origins without paths or wildcards.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+NUM_PROXIES = env.int("NUM_PROXIES", default=1)
+if NUM_PROXIES < 0:
+    print(  # noqa: T201
+        "FATAL: NUM_PROXIES must be a non-negative integer.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 # ---------------------------------------------------------------------------
 # HTTPS / proxy configuration
 #
 # SECURE_SSL_REDIRECT is False — HTTP→HTTPS redirect is handled by the upstream
-# load balancer or Nginx, not by Django. Performing the redirect here would
-# create an infinite loop because Nginx always connects to Django via HTTP on
-# the internal network.
+# load balancer or Nginx. Performing the redirect here would create an infinite
+# loop because Nginx always connects to Django via HTTP on the internal network.
 #
 # SECURE_PROXY_SSL_HEADER tells Django that when the upstream proxy sets
 # X-Forwarded-Proto: https, the original client connection was HTTPS.
@@ -100,13 +159,31 @@ SECURE_HSTS_PRELOAD = True
 SECURE_CONTENT_TYPE_NOSNIFF = True
 
 # ---------------------------------------------------------------------------
-# Validate critical secrets — refuse to start with insecure defaults
+# Validate critical secrets — refuse to start with missing/placeholder defaults
 # ---------------------------------------------------------------------------
 
-from .base import SECRET_KEY as _secret_key  # noqa: E402
+_insecure_defaults = {
+    "change-me",
+    "changeme",
+    "secret",
+    "django-insecure",
+    "nex-rate-limit-dev-change-me",
+}
 
-_insecure_defaults = {"change-me", "changeme", "secret", "django-insecure", "nex-rate-limit-dev-change-me"}
-if not _secret_key or _secret_key.lower() in _insecure_defaults or len(_secret_key) < 50:
+
+def _is_insecure_secret(value: str, *, min_len: int) -> bool:
+    clean = (value or "").strip()
+    low = clean.lower()
+    return (
+        not clean
+        or len(clean) < min_len
+        or low in _insecure_defaults
+        or low.startswith(("change-me", "changeme", "django-insecure"))
+        or "placeholder" in low
+    )
+
+
+if _is_insecure_secret(_secret_key, min_len=50):
     print(  # noqa: T201
         "FATAL: DJANGO_SECRET_KEY is missing or insecure. "
         "Provide a random 50+ character value in the production environment.",
@@ -115,7 +192,7 @@ if not _secret_key or _secret_key.lower() in _insecure_defaults or len(_secret_k
     sys.exit(1)
 
 _rate_limit_secret = env("RATE_LIMIT_HMAC_SECRET", default="")
-if not _rate_limit_secret or _rate_limit_secret.lower() in _insecure_defaults or len(_rate_limit_secret) < 32:
+if _is_insecure_secret(_rate_limit_secret, min_len=32):
     print(  # noqa: T201
         "FATAL: RATE_LIMIT_HMAC_SECRET is missing or insecure in production. "
         "Provide a dedicated 32+ character random secret.",
@@ -123,9 +200,8 @@ if not _rate_limit_secret or _rate_limit_secret.lower() in _insecure_defaults or
     )
     sys.exit(1)
 
-# Inter-service authentication secret validation
 _internal_service_secret = env("INTERNAL_SERVICE_SECRET", default="")
-if not _internal_service_secret or _internal_service_secret.lower() in _insecure_defaults or len(_internal_service_secret) < 32:
+if _is_insecure_secret(_internal_service_secret, min_len=32):
     print(  # noqa: T201
         "FATAL: INTERNAL_SERVICE_SECRET is missing or insecure in production. "
         "Provide a dedicated 32+ character random secret for inter-service communication.",
@@ -134,14 +210,21 @@ if not _internal_service_secret or _internal_service_secret.lower() in _insecure
     sys.exit(1)
 
 # ---------------------------------------------------------------------------
-# Database — must be set explicitly; no fallback in production
+# Database — must be set explicitly; no fallback or placeholder password
 # ---------------------------------------------------------------------------
 
 _prod_db = env.db("DATABASE_URL", default=None)
-if not _prod_db:
+if not _prod_db or not _prod_db.get("NAME") or not _prod_db.get("USER") or not _prod_db.get("PASSWORD"):
     print(  # noqa: T201
-        "FATAL: DATABASE_URL is not set. "
-        "The production application cannot start without it.",
+        "FATAL: DATABASE_URL is missing or incomplete in production. "
+        "Provide a valid postgres://user:password@host:port/db URL.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+if str(_prod_db.get("PASSWORD", "")).lower().startswith(("change-me", "changeme")) or "placeholder" in str(_prod_db.get("PASSWORD", "")).lower():
+    print(  # noqa: T201
+        "FATAL: DATABASE_URL contains a placeholder password in production.",
         file=sys.stderr,
     )
     sys.exit(1)
@@ -165,31 +248,28 @@ if _pg_password and DATABASES["default"].get("PASSWORD"):
         sys.exit(1)
 
 # ---------------------------------------------------------------------------
-# Validate MCP credential encryption key in production (no SECRET_KEY fallback)
+# Validate MCP credential encryption key in production (mandatory, no SECRET_KEY fallback)
 # ---------------------------------------------------------------------------
-from .base import MCP_CREDENTIALS_ENCRYPTION_KEY as _mcp_encryption_key  # noqa: E402
-from .base import MCP_ENABLED as _mcp_enabled  # noqa: E402
 
-if _mcp_enabled:
-    _clean_mcp_key = (_mcp_encryption_key or "").strip()
-    if not _clean_mcp_key or _clean_mcp_key.lower() in _insecure_defaults:
-        print(  # noqa: T201
-            "FATAL: MCP_CREDENTIALS_ENCRYPTION_KEY is missing or insecure "
-            "in production. Provide a dedicated 32-byte URL-safe base64 Fernet "
-            "key (no DJANGO_SECRET_KEY fallback is allowed).",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    try:
-        _decoded_mcp_key = _base64.urlsafe_b64decode(_clean_mcp_key.encode("ascii"))
-        _canonical_mcp_key = _base64.urlsafe_b64encode(_decoded_mcp_key).decode("ascii")
-        if len(_decoded_mcp_key) != 32 or _canonical_mcp_key != _clean_mcp_key:
-            raise ValueError("Invalid Fernet key length or encoding.")
-        _Fernet(_clean_mcp_key.encode("ascii"))
-    except Exception:
-        print(  # noqa: T201
-            "FATAL: MCP_CREDENTIALS_ENCRYPTION_KEY is invalid in production. "
-            "Must be a canonical 32-byte URL-safe base64 Fernet key.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+_clean_mcp_key = (_mcp_encryption_key or "").strip()
+if not _clean_mcp_key or _clean_mcp_key.lower() in _insecure_defaults or _clean_mcp_key.lower().startswith(("change-me", "changeme")):
+    print(  # noqa: T201
+        "FATAL: MCP_CREDENTIALS_ENCRYPTION_KEY is missing or insecure "
+        "in production. Provide a dedicated 32-byte URL-safe base64 Fernet "
+        "key (no DJANGO_SECRET_KEY fallback is allowed).",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+try:
+    _decoded_mcp_key = _base64.urlsafe_b64decode(_clean_mcp_key.encode("ascii"))
+    _canonical_mcp_key = _base64.urlsafe_b64encode(_decoded_mcp_key).decode("ascii")
+    if len(_decoded_mcp_key) != 32 or _canonical_mcp_key != _clean_mcp_key:
+        raise ValueError("Invalid Fernet key length or encoding.")
+    _Fernet(_clean_mcp_key.encode("ascii"))
+except Exception:
+    print(  # noqa: T201
+        "FATAL: MCP_CREDENTIALS_ENCRYPTION_KEY is invalid in production. "
+        "Must be a canonical 32-byte URL-safe base64 Fernet key.",
+        file=sys.stderr,
+    )
+    sys.exit(1)

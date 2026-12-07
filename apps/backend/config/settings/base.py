@@ -56,6 +56,7 @@ LOCAL_APPS: list[str] = [
     "apps.repositories",
     "apps.agent_runs",
     "apps.mcp",
+    "apps.sandbox",
 ]
 
 INSTALLED_APPS = DJANGO_APPS + THIRD_PARTY_APPS + LOCAL_APPS
@@ -463,6 +464,15 @@ MCP_ALLOWED_ENV_VARS: list[str] = _load_mcp_list_env(
     validate_hosts=False,
 )
 MCP_APPROVAL_TTL_SECONDS: int = env.int("MCP_APPROVAL_TTL_SECONDS", default=900)
+
+# ---------------------------------------------------------------------------
+# Code Sandbox Configuration (Step 17 — Gateway Governance Only, No Docker Sock)
+# ---------------------------------------------------------------------------
+
+SANDBOX_ENABLED: bool = env.bool("SANDBOX_ENABLED", default=True)
+SANDBOX_MAX_CONCURRENT_PER_USER: int = env.int("SANDBOX_MAX_CONCURRENT_PER_USER", default=4)
+SANDBOX_DEFAULT_TIMEOUT_SECONDS: int = env.int("SANDBOX_DEFAULT_TIMEOUT_SECONDS", default=60)
+SANDBOX_MAX_TIMEOUT_SECONDS: int = env.int("SANDBOX_MAX_TIMEOUT_SECONDS", default=300)
 
 # ---------------------------------------------------------------------------
 # Cross-Origin Resource Sharing (CORS) Configuration
