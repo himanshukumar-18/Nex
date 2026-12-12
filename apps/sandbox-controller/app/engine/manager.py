@@ -23,6 +23,7 @@ from app.core.config import Settings
 from app.core.logging import scrub_secrets
 from app.engine.contracts import (
     CleanupStatus,
+    CommandProfile,
     HostSecurityCapabilities,
     ReconcileReport,
     SandboxExecutionRequest,
@@ -46,7 +47,18 @@ from app.engine.policy import (
     resolve_allowed_image,
 )
 from app.engine.state_store import STATE_DIR_NAME, ExecutionStateStore
-from app.engine.workspace_staging import cleanup_staged_workspace, stage_clean_workspace
+from app.engine.test_report import (
+    REPORT_CONTAINER_PATH,
+    collect_structured_test_report,
+    supports_junit_report,
+)
+from app.engine.workspace_staging import (
+    REPORT_STAGING_DIR_NAME,
+    cleanup_staged_report_dir,
+    cleanup_staged_workspace,
+    stage_clean_workspace,
+    stage_report_directory,
+)
 
 logger = logging.getLogger("sandbox_controller.manager")
 
@@ -291,7 +303,10 @@ class SandboxExecutionManager:
         exec_id = (req.execution_id or str(uuid.uuid4())).strip().lower()
 
         try:
-            argv = build_command_argv(req)
+            report_path_arg = (
+                REPORT_CONTAINER_PATH if supports_junit_report(req.command_profile) else None
+            )
+            argv = build_command_argv(req, report_path=report_path_arg)
             image_ref = resolve_allowed_image(req, self._settings)
         except SandboxPolicyError as exc:
             raise SandboxManagerError(400, exc.code, exc.message) from exc
@@ -633,6 +648,8 @@ class SandboxExecutionManager:
         eff_timeout: int,
         deadline_epoch: float,
         started_monotonic: float,
+        command_profile: CommandProfile | None = None,
+        report_dir: Path | None = None,
     ) -> dict[str, Any]:
         """Wait for container termination while streaming bounded logs concurrently."""
         stream_fn = getattr(self._docker, "stream_logs", None)
@@ -714,6 +731,24 @@ class SandboxExecutionManager:
             err_code = "SANDBOX_NONZERO_EXIT"
             err_msg = f"Sandbox process exited cleanly with status code {exit_code}."
 
+        if command_profile is None:
+            async with self._lock:
+                rec = self._executions.get(execution_id)
+                if rec is not None:
+                    command_profile = rec.command_profile
+        test_report = (
+            collect_structured_test_report(
+                command_profile=command_profile,
+                status=final_status,
+                report_dir=report_dir,
+                stdout=log_res.stdout,
+                stderr=log_res.stderr,
+                settings=self._settings,
+            )
+            if command_profile is not None
+            else None
+        )
+
         return {
             "status": final_status,
             "exit_code": exit_code,
@@ -727,6 +762,7 @@ class SandboxExecutionManager:
             "truncated_stderr": log_res.truncated_stderr,
             "log_stream_error": log_res.stream_error,
             "duration_ms": duration_ms,
+            "test_report": test_report,
             "completed_at": datetime.now(UTC),
             "error_code": err_code,
             "error_message": err_msg,
@@ -774,6 +810,11 @@ class SandboxExecutionManager:
                     settings=self._settings,
                 )
                 staged_ok = True
+                staged_report = (
+                    stage_report_directory(execution_id, settings=self._settings)
+                    if supports_junit_report(req.command_profile)
+                    else None
+                )
 
                 await self._update_record(
                     execution_id,
@@ -806,6 +847,7 @@ class SandboxExecutionManager:
                     settings=self._settings,
                     capabilities=capabilities,
                     workspace_mount=staged.mount_spec,
+                    report_mount=staged_report.mount_spec if staged_report is not None else None,
                 )
 
                 container_name = f"nex-sbx-{execution_id[:24]}"
@@ -850,6 +892,8 @@ class SandboxExecutionManager:
                     eff_timeout=eff_timeout,
                     deadline_epoch=deadline_epoch,
                     started_monotonic=started_monotonic,
+                    command_profile=req.command_profile,
+                    report_dir=staged_report.report_path if staged_report is not None else None,
                 )
 
                 cleanup_ok, cleaned_at = await self._perform_idempotent_cleanup(
@@ -939,12 +983,22 @@ class SandboxExecutionManager:
         """Continue monitoring an active container that survived a controller restart."""
         started_monotonic = time.monotonic()
         try:
+            async with self._lock:
+                local_rec = self._executions.get(execution_id)
+            cmd_profile = local_rec.command_profile if local_rec is not None else None
+            report_dir = (
+                Path(self._settings.sandbox_staging_dir) / REPORT_STAGING_DIR_NAME / execution_id
+                if cmd_profile is not None and supports_junit_report(cmd_profile)
+                else None
+            )
             outcome_fields = await self._supervise_running_container(
                 execution_id=execution_id,
                 container_id=container_id,
                 eff_timeout=eff_timeout,
                 deadline_epoch=deadline_epoch,
                 started_monotonic=started_monotonic,
+                command_profile=cmd_profile,
+                report_dir=report_dir,
             )
             cleanup_ok, cleaned_at = await self._perform_idempotent_cleanup(
                 exec_id=execution_id,
@@ -1004,11 +1058,8 @@ class SandboxExecutionManager:
             container_id=container_id,
             log_task=None,
         )
-        cleanup_ok, cleaned_at = await self._perform_idempotent_cleanup(
-            exec_id=exec_id,
-            container_id=container_id,
-            remove_staging=True,
-        )
+        async with self._lock:
+            local_rec = self._executions.get(exec_id)
         if oom_killed:
             final_status = SandboxStatus.FAILED
             err_code = "SANDBOX_OOM_KILLED"
@@ -1021,6 +1072,28 @@ class SandboxExecutionManager:
             final_status = SandboxStatus.FAILED
             err_code = "SANDBOX_ORPHAN_EXITED"
             err_msg = f"Sandbox container exited (code={exit_code}) during controller downtime."
+
+        test_report = None
+        if local_rec is not None:
+            report_dir = (
+                Path(self._settings.sandbox_staging_dir) / REPORT_STAGING_DIR_NAME / exec_id
+                if supports_junit_report(local_rec.command_profile)
+                else None
+            )
+            test_report = collect_structured_test_report(
+                command_profile=local_rec.command_profile,
+                status=final_status,
+                report_dir=report_dir,
+                stdout=log_res.stdout,
+                stderr=log_res.stderr,
+                settings=self._settings,
+            )
+
+        cleanup_ok, cleaned_at = await self._perform_idempotent_cleanup(
+            exec_id=exec_id,
+            container_id=container_id,
+            remove_staging=True,
+        )
 
         updated = await self._update_record(
             exec_id,
@@ -1036,6 +1109,7 @@ class SandboxExecutionManager:
             truncated_stdout=log_res.truncated_stdout,
             truncated_stderr=log_res.truncated_stderr,
             log_stream_error=log_res.stream_error,
+            test_report=test_report,
             cleanup_status=CleanupStatus.CLEANED if cleanup_ok else CleanupStatus.CLEANUP_FAILED,
             cleaned_at=cleaned_at,
             completed_at=datetime.now(UTC),
@@ -1232,6 +1306,34 @@ class SandboxExecutionManager:
                             report.removed_staging_dirs += 1
                     except Exception as exc:
                         report.errors.append(f"staging:{child.name}:{scrub_secrets(str(exc))}")
+
+        report_base = staging_base / REPORT_STAGING_DIR_NAME
+        if report_base.exists() and report_base.is_dir():
+            for child in report_base.iterdir():
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                if child.name in active_execs and not force_all:
+                    continue
+                try:
+                    age = now_epoch - child.stat().st_mtime
+                except OSError:
+                    age = 0.0
+                child_rec = self._executions.get(child.name) or (
+                    saved_c.result if (saved_c := self._state_store.load(child.name)) is not None else None
+                )
+                child_terminal = child_rec is not None and child_rec.status.value in _TERMINAL_STATUS_VALUES
+                if force_all or (
+                    child.name not in active_execs
+                    and (
+                        child_rec is None
+                        or child_terminal
+                        or age > float(self._settings.sandbox_orphan_max_age_seconds)
+                    )
+                ):
+                    try:
+                        cleanup_staged_report_dir(child.name, settings=self._settings)
+                    except Exception as exc:
+                        report.errors.append(f"report_dir:{child.name}:{scrub_secrets(str(exc))}")
 
         # Prune aged-out terminal state files cleanly so disk usage stays bounded.
         for saved_state in self._state_store.list_all():

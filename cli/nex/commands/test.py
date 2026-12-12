@@ -11,6 +11,7 @@ import sys
 from typing import Annotated, Any
 
 import typer
+from rich.markup import escape
 
 from nex.client.exceptions import (
     NexClientAuthError,
@@ -217,23 +218,122 @@ def test(
             f"Run {run_id} | Target: {clean_target_rel or '<root>'}",
         )
         result_payload = final_run.get("result") or {}
-        cli_ctx.output.print_key_value_pairs(
-            "Sandbox Result",
-            [
-                ("Run ID", run_id),
-                ("Status", str(final_run.get("status", "unknown")).upper()),
-                ("Runtime Profile", str(result_payload.get("runtime_profile") or runtime_profile or "auto")),
-                ("Command Profile", str(result_payload.get("command_profile") or profile or "auto")),
-                ("Exit Code", str(result_payload.get("exit_code", "—"))),
-                ("Cleanup Status", str(result_payload.get("cleanup_status", "—"))),
-            ],
+        raw_test_report = result_payload.get("test_report")
+        test_report: dict[str, Any] = raw_test_report if isinstance(raw_test_report, dict) else {}
+        report_status = str(test_report.get("report_status") or "")
+        framework = str(
+            test_report.get("framework")
+            or result_payload.get("command_profile")
+            or profile
+            or "auto"
         )
+        duration_sec = test_report.get("duration_seconds")
+        duration_ms = result_payload.get("duration_ms")
+        if duration_sec is not None:
+            duration_label = f"{float(duration_sec):.2f}s"
+        elif duration_ms is not None:
+            duration_label = f"{float(duration_ms) / 1000.0:.2f}s"
+        else:
+            duration_label = "—"
+
+        summary_pairs: list[tuple[str, Any]] = [
+            ("Run ID", run_id),
+            ("Status", str(final_run.get("status", "unknown")).upper()),
+            ("Framework", escape(framework)),
+            ("Runtime Profile", str(result_payload.get("runtime_profile") or runtime_profile or "auto")),
+            ("Duration", duration_label),
+            ("Exit Code", str(result_payload.get("exit_code", "—"))),
+            ("Cleanup Status", str(result_payload.get("cleanup_status", "—"))),
+        ]
+        if report_status:
+            summary_pairs.append(("Report Status", report_status.upper()))
+        if report_status == "parsed":
+            passed_val = test_report.get("passed_tests")
+            failed_val = test_report.get("failed_tests")
+            skipped_val = test_report.get("skipped_tests")
+            errors_val = test_report.get("error_count")
+            total_val = test_report.get("total_tests")
+            summary_pairs.extend(
+                [
+                    ("Total Tests", str(total_val if total_val is not None else "—")),
+                    ("Passed", f"[bold #22C55E]{passed_val or 0}[/bold #22C55E]"),
+                    (
+                        "Failed",
+                        f"[bold #EF4444]{failed_val}[/bold #EF4444]"
+                        if failed_val
+                        else "0",
+                    ),
+                    (
+                        "Skipped",
+                        f"[bold #F59E0B]{skipped_val}[/bold #F59E0B]"
+                        if skipped_val
+                        else "0",
+                    ),
+                    (
+                        "Errors",
+                        f"[bold #EF4444]{errors_val}[/bold #EF4444]"
+                        if errors_val
+                        else "0",
+                    ),
+                ]
+            )
+
+        cli_ctx.output.print_key_value_pairs("Sandbox Result", summary_pairs)
+
+        if report_status in {"missing", "malformed", "oversized"}:
+            parse_err = str(test_report.get("parse_error") or "").strip()
+            detail_suffix = f" ({escape(parse_err)})" if parse_err else ""
+            cli_ctx.output.print_warning(
+                f"Structured test report status is {report_status.upper()}{detail_suffix}; "
+                "showing raw sandbox output."
+            )
+        elif report_status == "unavailable":
+            cli_ctx.output.print_info(
+                "Structured JUnit/test metrics were unavailable for this run; showing raw sandbox output."
+            )
+
+        failures = test_report.get("failures") or []
+        if isinstance(failures, list) and failures:
+            rows: list[list[str]] = []
+            for item in failures:
+                if not isinstance(item, dict):
+                    continue
+                msg_line = " ".join(str(item.get("message") or "").splitlines()).strip()
+                if len(msg_line) > 140:
+                    msg_line = msg_line[:137] + "..."
+                rows.append(
+                    [
+                        escape(str(item.get("test_name") or "(unnamed)")),
+                        escape(str(item.get("test_file") or "—")),
+                        escape(str(item.get("error_type") or "failure")),
+                        escape(msg_line or "—"),
+                    ]
+                )
+            if rows:
+                cli_ctx.output.print_table(
+                    "Failed Tests",
+                    ["Test", "File", "Type", "Error"],
+                    rows,
+                )
+            for item in failures:
+                if not isinstance(item, dict) or not item.get("traceback"):
+                    continue
+                name_hdr = escape(str(item.get("test_name") or "failure"))
+                tb_body = escape(str(item["traceback"]))
+                cli_ctx.output.print_info(f"[bold #EF4444]{name_hdr}[/bold #EF4444]\n[dim]{tb_body}[/dim]")
+
+        if test_report.get("truncated"):
+            cli_ctx.output.print_warning(
+                "Structured failure details exceeded report bounds and were truncated."
+            )
         if result_payload.get("truncated_stdout") or result_payload.get("truncated_stderr"):
             cli_ctx.output.print_warning(
                 "Sandbox output exceeded the configured byte ceiling and was truncated."
             )
         if result_payload.get("stdout_excerpt"):
-            cli_ctx.output.print_info(str(result_payload["stdout_excerpt"]))
+            cli_ctx.output.print_info(escape(str(result_payload["stdout_excerpt"])))
+        if result_payload.get("stderr_excerpt"):
+            cli_ctx.output.print_warning(escape(str(result_payload["stderr_excerpt"])))
         if final_run.get("status") != "completed":
             sys.exit(1)
         return

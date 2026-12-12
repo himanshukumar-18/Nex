@@ -154,7 +154,37 @@ def load_compact_seccomp_profile() -> str:
     return json.dumps(raw, separators=(",", ":"))
 
 
-def build_command_argv(req: SandboxExecutionRequest) -> list[str]:
+def _build_reporter_args(command_profile: CommandProfile, report_path: str | None) -> list[str]:
+    if report_path is None:
+        return []
+    clean_path = report_path.strip()
+    if not re.fullmatch(r"^/nex-report/[A-Za-z0-9_.-]+$", clean_path):
+        raise SandboxPolicyError(
+            "SANDBOX_INVALID_ARG_PATH",
+            "Structured test report path is invalid.",
+        )
+    reporter_map: dict[CommandProfile, list[str]] = {
+        CommandProfile.PYTEST: [f"--junitxml={clean_path}"],
+        CommandProfile.VITEST: [
+            "--reporter=default",
+            "--reporter=junit",
+            f"--outputFile.junit={clean_path}",
+        ],
+        CommandProfile.NODE_TEST: [
+            "--test-reporter=spec",
+            "--test-reporter-destination=stdout",
+            "--test-reporter=junit",
+            f"--test-reporter-destination={clean_path}",
+        ],
+    }
+    return reporter_map.get(command_profile, [])
+
+
+def build_command_argv(
+    req: SandboxExecutionRequest,
+    *,
+    report_path: str | None = None,
+) -> list[str]:
     """Resolve structured CommandProfile + bounded extra_args into a strict argv array."""
     expected_runtime, base_argv = _COMMAND_PROFILE_MAP[req.command_profile]
     if req.runtime_profile != expected_runtime:
@@ -186,7 +216,8 @@ def build_command_argv(req: SandboxExecutionRequest) -> list[str]:
             )
         validated_extra.append(arg)
 
-    return [*base_argv, *validated_extra]
+    reporter_args = _build_reporter_args(req.command_profile, report_path)
+    return [*base_argv, *reporter_args, *validated_extra]
 
 
 def resolve_allowed_image(req: SandboxExecutionRequest, settings: Settings) -> str:
@@ -284,6 +315,7 @@ def build_container_spec(
     settings: Settings,
     capabilities: HostSecurityCapabilities,
     workspace_mount: dict[str, Any],
+    report_mount: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], SecurityProfileSummary]:
     """Assemble hardened Docker Engine `/containers/create` payload and audit summary."""
     if not capabilities.policy_ready:
@@ -374,7 +406,7 @@ def build_container_spec(
                 "/tmp": tmpfs_opts,
                 "/run": run_tmpfs_opts,
             },
-            "Mounts": [workspace_mount],
+            "Mounts": [workspace_mount, report_mount] if report_mount is not None else [workspace_mount],
             "Ulimits": [
                 {"Name": "nofile", "Soft": 256, "Hard": 256},
                 {"Name": "fsize", "Soft": 10 * 1024 * 1024, "Hard": 10 * 1024 * 1024},

@@ -672,3 +672,87 @@ async def test_internal_sandbox_lease_status_endpoint(client, unauth_client) -> 
         res_inactive = await client.get("/api/v1/internal/sandbox/leases/exec-check-1")
         assert res_inactive.status_code == 200
         assert res_inactive.json()["active"] is False
+
+
+@pytest.mark.asyncio
+async def test_sandbox_manager_emits_structured_test_summary_and_preserves_backward_compat() -> None:
+    from app.agents.test_workflow import SummarizeTestResultsNode
+    from app.sandbox.contracts import StructuredTestFailure, StructuredTestReport
+
+    finished = _fake_outcome(status="failed", exit_code=1, stdout="1 failed, 2 passed")
+    finished.test_report = StructuredTestReport(
+        report_status="parsed",
+        report_format="junit_xml",
+        framework="pytest",
+        total_tests=3,
+        passed_tests=2,
+        failed_tests=1,
+        skipped_tests=0,
+        error_count=0,
+        duration_seconds=0.45,
+        failures=[
+            StructuredTestFailure(
+                test_name="test_broken",
+                test_file="tests/test_api.py:14",
+                error_type="AssertionError",
+                message="assert 200 == 500",
+                traceback="tests/test_api.py:14: AssertionError",
+            )
+        ],
+    )
+
+    controller = MagicMock(spec=SandboxControllerClient)
+    controller.start_execution = AsyncMock(return_value=finished)
+
+    auth_resp = MagicMock()
+    auth_resp.status_code = 200
+    auth_resp.content = b'{"allowed": true}'
+    auth_resp.json.return_value = {"allowed": True}
+    http_client = MagicMock()
+    http_client.post = AsyncMock(return_value=auth_resp)
+
+    sim_redis = _make_in_memory_quota_redis()
+    emitted_events: list[dict[str, Any]] = []
+
+    async def _capture_emit(**kwargs: Any) -> None:
+        emitted_events.append(kwargs)
+
+    mgr = SandboxRuntimeManager(controller_client=controller)
+    with (
+        patch("app.sandbox.manager.get_http_client_instance", AsyncMock(return_value=http_client)),
+        patch("app.sandbox.manager.get_redis_client", AsyncMock(return_value=sim_redis)),
+        patch("app.sandbox.manager.runtime_event_publisher.emit", side_effect=_capture_emit),
+    ):
+        outcome = await mgr.run(
+            run_id="run-struct-1",
+            user_id="user-1",
+            repository_id="22222222-2222-4222-8222-222222222222",
+        )
+
+    assert outcome.test_report is not None
+    assert outcome.test_report.failed_tests == 1
+    failed_events = [e for e in emitted_events if e.get("event_type") == "sandbox.failed"]
+    assert len(failed_events) == 1
+    summary = failed_events[0]["data"]["test_summary"]
+    assert summary["report_status"] == "parsed"
+    assert summary["passed_tests"] == 2
+    assert summary["failed_tests"] == 1
+    assert summary["failure_count"] == 1
+
+    # SummarizeTestResultsNode embeds test_report cleanly alongside stdout/stderr
+    summarized = await SummarizeTestResultsNode()({"metadata": {"sandbox_outcome": outcome.model_dump(mode="json")}})
+    assert summarized["result"]["test_report"]["failures"][0]["test_name"] == "test_broken"
+
+    # Backward compatibility: legacy outcome without test_report still serializes cleanly
+    legacy = SandboxOutcome.model_validate(
+        {
+            "execution_id": "exec-legacy",
+            "run_id": "r1",
+            "user_id": "u1",
+            "repository_id": "repo1",
+            "runtime_profile": "python",
+            "command_profile": "pytest",
+            "status": "succeeded",
+        }
+    )
+    assert legacy.test_report is None

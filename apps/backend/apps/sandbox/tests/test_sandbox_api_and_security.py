@@ -259,3 +259,86 @@ class SandboxBackendSecurityTests(APITestCase):
             self.assertEqual(detail.status_code, status.HTTP_200_OK)
             self.assertEqual(detail.data["status"], "succeeded")
             self.assertEqual(detail.data["cleanup_status"], "cleaned")
+
+    def test_structured_test_report_persistence_secret_scrubbing_and_legacy_compat(self) -> None:
+        exec_id = f"sbx-{uuid.uuid4().hex[:12]}"
+        with override_settings(INTERNAL_SERVICE_SECRET="nex-internal-dev-key-change-in-production"):
+            res = self.client.post(
+                "/api/v1/internal/sandbox/executions/",
+                {
+                    "execution_id": exec_id,
+                    "user_id": str(self.user_a.id),
+                    "repository_id": str(self.repo_a.id),
+                    "runtime_profile": "python",
+                    "command_profile": "pytest",
+                    "status": "failed",
+                    "cleanup_status": "cleaned",
+                    "exit_code": 1,
+                    "test_report": {
+                        "report_status": "parsed",
+                        "report_format": "junit_xml",
+                        "framework": "pytest",
+                        "total_tests": 3,
+                        "passed_tests": 1,
+                        "failed_tests": 1,
+                        "skipped_tests": 1,
+                        "error_count": 0,
+                        "duration_seconds": 0.32,
+                        "failures": [
+                            {
+                                "test_name": "test_auth_token",
+                                "test_file": "tests/test_auth.py:12",
+                                "error_type": "AssertionError",
+                                "message": "failed with token=sk-SecretBackend1234567890",
+                                "traceback": "token=ghp_SecretGitHub1234567890\nAssertionError",
+                            }
+                        ],
+                        "truncated": False,
+                    },
+                },
+                format="json",
+                **self.internal_headers,
+            )
+            self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+
+            # Duplicate callback must not create duplicates or overwrite terminal failure record
+            res_dup = self.client.post(
+                "/api/v1/internal/sandbox/executions/",
+                {
+                    "execution_id": exec_id,
+                    "user_id": str(self.user_a.id),
+                    "repository_id": str(self.repo_a.id),
+                    "status": "succeeded",
+                    "test_report": {"report_status": "missing"},
+                },
+                format="json",
+                **self.internal_headers,
+            )
+            self.assertEqual(res_dup.status_code, status.HTTP_200_OK)
+            self.assertEqual(SandboxExecution.objects.filter(execution_id=exec_id).count(), 1)
+
+        obj = SandboxExecution.objects.get(execution_id=exec_id)
+        self.assertEqual(obj.status, SandboxExecution.Status.FAILED)
+        self.assertEqual(obj.test_report["total_tests"], 3)
+        self.assertEqual(obj.test_report["skipped_tests"], 1)
+        failure = obj.test_report["failures"][0]
+        self.assertNotIn("sk-SecretBackend", failure["message"])
+        self.assertNotIn("ghp_SecretGitHub", failure["traceback"])
+        self.assertIn("[REDACTED]", failure["message"])
+        self.assertIn("[REDACTED]", failure["traceback"])
+
+        # User-facing detail serializer includes sanitized test_report & legacy rows stay valid
+        legacy = SandboxExecution.objects.create(
+            execution_id=f"sbx-legacy-{uuid.uuid4().hex[:8]}",
+            user=self.user_a,
+            repository=self.repo_a,
+            status=SandboxExecution.Status.SUCCEEDED,
+        )
+        self.client.force_authenticate(user=self.user_a)
+        detail_new = self.client.get(f"/api/v1/sandbox/executions/{exec_id}/")
+        self.assertEqual(detail_new.status_code, status.HTTP_200_OK)
+        self.assertEqual(detail_new.data["test_report"]["passed_tests"], 1)
+
+        detail_old = self.client.get(f"/api/v1/sandbox/executions/{legacy.execution_id}/")
+        self.assertEqual(detail_old.status_code, status.HTTP_200_OK)
+        self.assertEqual(detail_old.data["test_report"], {})

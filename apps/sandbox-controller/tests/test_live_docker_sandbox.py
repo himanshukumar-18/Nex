@@ -272,6 +272,68 @@ async def test_live_docker_sandbox_node_runtime() -> None:
                 f"status={res.status} msg={res.error_message} stdout={res.stdout_excerpt} stderr={res.stderr_excerpt}"
             )
             assert res.cleanup_status == CleanupStatus.CLEANED
+            assert res.test_report is not None
+            assert res.test_report.report_status == "parsed"
+            assert res.test_report.total_tests == 1
+            assert res.test_report.passed_tests == 1
+            assert res.test_report.failed_tests == 0
+        finally:
+            await docker.close()
+
+
+async def test_live_docker_sandbox_pytest_structured_failures_and_skips() -> None:
+    repo_uuid = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+    with tempfile.TemporaryDirectory(prefix="nex-live-ws-") as tmp_dir:
+        ws_root = Path(tmp_dir)
+        repo_dir = ws_root / repo_uuid
+        repo_dir.mkdir(parents=True)
+        (repo_dir / "test_report_probe.py").write_text(
+            "import pytest\n\n"
+            "def test_pass():\n"
+            "    assert 2 + 2 == 4\n\n"
+            "@pytest.mark.skip(reason='expected skip')\n"
+            "def test_skipped():\n"
+            "    assert True\n\n"
+            "def test_fail_leak():\n"
+            "    secret = 'sk-liveLeakSecret1234567890abcdef'\n"
+            "    assert secret == 'other'\n",
+            encoding="utf-8",
+        )
+
+        settings = Settings(
+            app_env="test",
+            internal_service_key="test-live-key-12345",
+            sandbox_workspace_root=str(ws_root),
+            sandbox_staging_dir="/sandbox-staging",
+            sandbox_staging_volume=os.environ.get("SANDBOX_STAGING_VOLUME", "nex_sandbox_staging"),
+        )
+        docker = DockerEngineClient(settings)
+        mgr = SandboxExecutionManager(settings, docker)
+        try:
+            res = await mgr.submit_execution(
+                SandboxExecutionRequest(
+                    execution_id=f"live-rep-{uuid.uuid4().hex[:10]}",
+                    run_id="live-run-report",
+                    user_id="live-user-1",
+                    repository_id=repo_uuid,
+                    runtime_profile=RuntimeProfile.PYTHON,
+                    command_profile=CommandProfile.PYTEST,
+                    timeout_seconds=25,
+                )
+            )
+            assert res.status == SandboxStatus.FAILED
+            assert res.cleanup_status == CleanupStatus.CLEANED
+            assert res.test_report is not None
+            assert res.test_report.report_status == "parsed"
+            assert res.test_report.framework == "pytest"
+            assert res.test_report.total_tests == 3
+            assert res.test_report.passed_tests == 1
+            assert res.test_report.failed_tests == 1
+            assert res.test_report.skipped_tests == 1
+            assert len(res.test_report.failures) == 1
+            assert res.test_report.failures[0].test_name == "test_fail_leak"
+            assert "sk-liveLeakSecret" not in res.test_report.failures[0].traceback
+            assert "[REDACTED]" in res.test_report.failures[0].traceback
         finally:
             await docker.close()
 
@@ -283,6 +345,8 @@ async def _run_all_live_probes() -> None:
     print("LIVE_PROBE_2_HARD_TIMEOUT_KILL_AND_CLEANUP: PASS")
     await test_live_docker_sandbox_node_runtime()
     print("LIVE_PROBE_3_NODE_RUNTIME_SANDBOX: PASS")
+    await test_live_docker_sandbox_pytest_structured_failures_and_skips()
+    print("LIVE_PROBE_4_PYTEST_STRUCTURED_TEST_REPORT: PASS")
 
 
 if __name__ == "__main__":

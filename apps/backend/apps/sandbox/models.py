@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from django.conf import settings
 from django.db import models
@@ -28,6 +29,70 @@ def scrub_sandbox_text(text: str, *, max_chars: int = 65536) -> str:
     for pat in _SECRET_REDACT_PATTERNS:
         cleaned = pat.sub("[REDACTED]", cleaned)
     return cleaned[:max_chars]
+
+
+_VALID_REPORT_STATUSES: frozenset[str] = frozenset(
+    {"parsed", "missing", "malformed", "oversized", "unavailable"}
+)
+
+
+def _clean_nonneg_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    return None
+
+
+def _clean_nonneg_float(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and value >= 0:
+        return round(float(value), 4)
+    return None
+
+
+def sanitize_test_report(raw: Any) -> dict[str, Any]:
+    """Scrub secrets and enforce size bounds on persisted structured test reports."""
+    if not isinstance(raw, dict) or not raw:
+        return {}
+
+    raw_status = str(raw.get("report_status") or "unavailable").strip().lower()[:32]
+    report_status = raw_status if raw_status in _VALID_REPORT_STATUSES else "unavailable"
+
+    raw_failures = raw.get("failures")
+    failures_out: list[dict[str, str]] = []
+    truncated = bool(raw.get("truncated", False))
+    if isinstance(raw_failures, list):
+        if len(raw_failures) > 25:
+            truncated = True
+        for item in raw_failures[:25]:
+            if not isinstance(item, dict):
+                continue
+            failures_out.append(
+                {
+                    "test_name": scrub_sandbox_text(str(item.get("test_name") or ""), max_chars=256),
+                    "test_file": scrub_sandbox_text(str(item.get("test_file") or ""), max_chars=256),
+                    "error_type": scrub_sandbox_text(str(item.get("error_type") or ""), max_chars=128),
+                    "message": scrub_sandbox_text(str(item.get("message") or ""), max_chars=512),
+                    "traceback": scrub_sandbox_text(str(item.get("traceback") or ""), max_chars=2048),
+                }
+            )
+
+    return {
+        "report_status": report_status,
+        "report_format": scrub_sandbox_text(str(raw.get("report_format") or "none"), max_chars=32),
+        "framework": scrub_sandbox_text(str(raw.get("framework") or ""), max_chars=64),
+        "total_tests": _clean_nonneg_int(raw.get("total_tests")),
+        "passed_tests": _clean_nonneg_int(raw.get("passed_tests")),
+        "failed_tests": _clean_nonneg_int(raw.get("failed_tests")),
+        "skipped_tests": _clean_nonneg_int(raw.get("skipped_tests")),
+        "error_count": _clean_nonneg_int(raw.get("error_count")),
+        "duration_seconds": _clean_nonneg_float(raw.get("duration_seconds")),
+        "failures": failures_out,
+        "truncated": truncated,
+        "parse_error": scrub_sandbox_text(str(raw.get("parse_error") or ""), max_chars=512),
+    }
 
 
 class SandboxExecution(BaseModel):
@@ -150,6 +215,11 @@ class SandboxExecution(BaseModel):
     staged_bytes = models.BigIntegerField(default=0)
     skipped_files = models.PositiveIntegerField(default=0)
     duration_ms = models.FloatField(null=True, blank=True)
+    test_report = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Structured test counts and bounded failure details parsed alongside stdout/stderr (Step 17.4).",
+    )
     security_profile = models.JSONField(
         default=dict,
         blank=True,

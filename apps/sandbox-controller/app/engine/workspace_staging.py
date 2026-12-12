@@ -22,6 +22,8 @@ from app.core.config import Settings
 from app.engine.contracts import WorkspaceMode
 from app.engine.policy import SANDBOX_GID, SANDBOX_UID, SandboxPolicyError
 
+REPORT_STAGING_DIR_NAME = ".reports"
+
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.IGNORECASE,
@@ -299,12 +301,67 @@ def stage_clean_workspace(
     )
 
 
-def cleanup_staged_workspace(execution_id: str, *, settings: Settings) -> bool:
-    """Securely remove temporary staging files (even read-only 0555/0444 trees)."""
+@dataclass(frozen=True)
+class StagedReportDir:
+    """Metadata and Docker volume subpath mount for isolated test report output."""
+
+    execution_id: str
+    report_path: Path
+    mount_spec: dict[str, Any]
+
+
+def stage_report_directory(execution_id: str, *, settings: Settings) -> StagedReportDir:
+    """Create isolated per-execution report output dir under `<staging>/.reports/<exec_id>`."""
     safe_exec_id = _validate_safe_execution_id(execution_id)
-    dest_root = Path(settings.sandbox_staging_dir) / safe_exec_id
-    if not dest_root.exists():
+    report_root = Path(settings.sandbox_staging_dir) / REPORT_STAGING_DIR_NAME
+    report_root.mkdir(parents=True, exist_ok=True)
+    if os.geteuid() == 0:
+        try:
+            os.chmod(report_root, 0o755)
+        except OSError:
+            pass
+
+    dest_dir = report_root / safe_exec_id
+    if dest_dir.is_symlink():
+        raise SandboxPolicyError(
+            "SANDBOX_SYMLINK_VIOLATION",
+            "Symlink detected at sandbox report staging path.",
+        )
+    if dest_dir.exists():
+        cleanup_staged_report_dir(safe_exec_id, settings=settings)
+
+    dest_dir.mkdir(parents=True, exist_ok=False)
+    if os.geteuid() == 0:
+        os.chown(dest_dir, SANDBOX_UID, SANDBOX_GID)
+        os.chmod(dest_dir, 0o700)
+    else:
+        os.chmod(dest_dir, 0o777)
+
+    mount_spec: dict[str, Any] = {
+        "Type": "volume",
+        "Source": settings.sandbox_staging_volume,
+        "Target": "/nex-report",
+        "ReadOnly": False,
+        "VolumeOptions": {
+            "Subpath": f"{REPORT_STAGING_DIR_NAME}/{safe_exec_id}",
+        },
+    }
+    return StagedReportDir(
+        execution_id=safe_exec_id,
+        report_path=dest_dir,
+        mount_spec=mount_spec,
+    )
+
+
+def cleanup_staged_report_dir(execution_id: str, *, settings: Settings) -> bool:
+    """Securely remove isolated temporary test report directory."""
+    safe_exec_id = _validate_safe_execution_id(execution_id)
+    dest_dir = Path(settings.sandbox_staging_dir) / REPORT_STAGING_DIR_NAME / safe_exec_id
+    if not dest_dir.exists() and not dest_dir.is_symlink():
         return True
+    if dest_dir.is_symlink():
+        dest_dir.unlink(missing_ok=True)
+        return not dest_dir.exists()
 
     def _on_rm_error(func: Any, path: str, exc_info: Any) -> None:
         try:
@@ -313,10 +370,35 @@ def cleanup_staged_workspace(execution_id: str, *, settings: Settings) -> bool:
         except OSError:
             pass
 
-    for current, _, _ in os.walk(dest_root, followlinks=False):
+    for current, _, _ in os.walk(dest_dir, followlinks=False):
         try:
             os.chmod(current, 0o700)
         except OSError:
             pass
-    shutil.rmtree(dest_root, onerror=_on_rm_error)
-    return not dest_root.exists()
+    shutil.rmtree(dest_dir, onerror=_on_rm_error)
+    return not dest_dir.exists()
+
+
+def cleanup_staged_workspace(execution_id: str, *, settings: Settings) -> bool:
+    """Securely remove temporary staging files (even read-only 0555/0444 trees) and reports."""
+    safe_exec_id = _validate_safe_execution_id(execution_id)
+    dest_root = Path(settings.sandbox_staging_dir) / safe_exec_id
+    workspace_ok = True
+    if dest_root.exists():
+        def _on_rm_error(func: Any, path: str, exc_info: Any) -> None:
+            try:
+                os.chmod(path, 0o700)
+                func(path)
+            except OSError:
+                pass
+
+        for current, _, _ in os.walk(dest_root, followlinks=False):
+            try:
+                os.chmod(current, 0o700)
+            except OSError:
+                pass
+        shutil.rmtree(dest_root, onerror=_on_rm_error)
+        workspace_ok = not dest_root.exists()
+
+    report_ok = cleanup_staged_report_dir(safe_exec_id, settings=settings)
+    return workspace_ok and report_ok

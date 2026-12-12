@@ -41,6 +41,7 @@ def _register_workflows() -> None:
     Phase 4 registers the real InspectWorkflow for 'inspect'.
     Remaining commands are registered with their Phase 3 stubs.
     """
+    from app.agents.coding import CodingAgentWorkflow
     from app.agents.execution import STUB_WORKFLOWS
     from app.agents.inspect_workflow import InspectWorkflow
     from app.agents.test_workflow import TestWorkflow
@@ -49,10 +50,11 @@ def _register_workflows() -> None:
     # Register real workflows
     workflow_registry.register("inspect", InspectWorkflow())
     workflow_registry.register("test", TestWorkflow())
+    workflow_registry.register("coding", CodingAgentWorkflow())
 
     # Register remaining stub workflows for review, fix, security
     for command, workflow in STUB_WORKFLOWS.items():
-        if command not in ("inspect", "test"):
+        if command not in ("inspect", "test", "coding"):
             workflow_registry.register(command, workflow)
             logger.info("Registered stub workflow for '%s' (Phase 3 placeholder)", command)
 

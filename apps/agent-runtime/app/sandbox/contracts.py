@@ -27,6 +27,37 @@ class WorkspaceMode(StrEnum):
     ISOLATED_RW = "isolated_rw"
 
 
+class StructuredTestFailure(BaseModel):
+    """Bounded, secret-scrubbed failure details for one failed/errored test case."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    test_name: str
+    test_file: str = ""
+    error_type: str = ""
+    message: str = ""
+    traceback: str = ""
+
+
+class StructuredTestReport(BaseModel):
+    """Structured test intelligence parsed alongside raw stdout/stderr."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    report_status: str
+    report_format: str = "none"
+    framework: str = ""
+    total_tests: int | None = None
+    passed_tests: int | None = None
+    failed_tests: int | None = None
+    skipped_tests: int | None = None
+    error_count: int | None = None
+    duration_seconds: float | None = None
+    failures: list[StructuredTestFailure] = Field(default_factory=list)
+    truncated: bool = False
+    parse_error: str = ""
+
+
 class SandboxStatus(StrEnum):
     QUEUED = "queued"
     CREATING = "creating"
@@ -98,6 +129,7 @@ class SandboxOutcome(BaseModel):
     staged_bytes: int = 0
     skipped_files: int = 0
     duration_ms: float | None = None
+    test_report: StructuredTestReport | None = None
     security_profile: dict[str, Any] = Field(default_factory=dict)
     error_code: str = ""
     error_message: str = ""

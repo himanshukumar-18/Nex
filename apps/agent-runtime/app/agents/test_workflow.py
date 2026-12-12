@@ -215,6 +215,7 @@ class SummarizeTestResultsNode(BaseNode):
             "oom_killed": bool(outcome.get("oom_killed", False)),
             "cleanup_status": outcome.get("cleanup_status", ""),
             "duration_ms": outcome.get("duration_ms"),
+            "test_report": outcome.get("test_report"),
             "staged_files": outcome.get("staged_files", 0),
             "skipped_files": outcome.get("skipped_files", 0),
             "stdout_bytes": outcome.get("stdout_bytes", 0),

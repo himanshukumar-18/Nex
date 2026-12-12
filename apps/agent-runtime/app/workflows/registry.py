@@ -21,6 +21,7 @@ ALLOWED_COMMANDS: set[str] = {
     "fix",
     "test",
     "security",
+    "coding",
 }
 
 

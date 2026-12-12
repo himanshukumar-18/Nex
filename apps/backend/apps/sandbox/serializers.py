@@ -43,6 +43,7 @@ class SandboxExecutionSerializer(serializers.ModelSerializer[SandboxExecution]):
             "staged_bytes",
             "skipped_files",
             "duration_ms",
+            "test_report",
             "security_profile",
             "error_code",
             "error_message",

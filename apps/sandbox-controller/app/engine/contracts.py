@@ -49,6 +49,47 @@ class CleanupStatus(StrEnum):
     CLEANUP_FAILED = "cleanup_failed"
 
 
+class TestReportStatus(StrEnum):
+    """Availability and parsing outcome for structured test reports (Step 17.4)."""
+
+    PARSED = "parsed"
+    MISSING = "missing"
+    MALFORMED = "malformed"
+    OVERSIZED = "oversized"
+    UNAVAILABLE = "unavailable"
+
+
+class StructuredTestFailure(BaseModel):
+    """Bounded, secret-scrubbed failure details for one failed/errored test case."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    test_name: str
+    test_file: str = ""
+    error_type: str = ""
+    message: str = ""
+    traceback: str = ""
+
+
+class StructuredTestReport(BaseModel):
+    """Structured test intelligence parsed alongside raw sandbox stdout/stderr."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    report_status: TestReportStatus
+    report_format: str = "none"
+    framework: str = ""
+    total_tests: int | None = None
+    passed_tests: int | None = None
+    failed_tests: int | None = None
+    skipped_tests: int | None = None
+    error_count: int | None = None
+    duration_seconds: float | None = None
+    failures: list[StructuredTestFailure] = Field(default_factory=list)
+    truncated: bool = False
+    parse_error: str = ""
+
+
 class SandboxExecutionRequest(BaseModel):
     """Typed, strictly bounded request sent by FastAPI agent-runtime only."""
 
@@ -144,6 +185,7 @@ class SandboxExecutionResult(BaseModel):
     staged_bytes: int = 0
     skipped_files: int = 0
     duration_ms: float | None = None
+    test_report: StructuredTestReport | None = None
     security_profile: SecurityProfileSummary
     error_code: str = ""
     error_message: str = ""

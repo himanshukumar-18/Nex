@@ -355,14 +355,47 @@ class SandboxRuntimeManager:
                 SandboxStatus.FAILED.value: ("sandbox.failed", "error"),
             }.get(outcome.status, ("sandbox.failed", "error"))
 
+            terminal_message = (
+                f"Sandbox finished with status={outcome.status} "
+                f"(exit_code={outcome.exit_code}, cleanup={outcome.cleanup_status})."
+            )
+            test_summary: dict[str, Any] | None = None
+            report_payload = (
+                outcome.test_report.model_dump(mode="json")
+                if outcome.test_report is not None
+                else None
+            )
+            if report_payload:
+                r_status = str(report_payload.get("report_status") or "")
+                r_fw = str(report_payload.get("framework") or outcome.command_profile)
+                if r_status == "parsed":
+                    p_cnt = report_payload.get("passed_tests")
+                    f_cnt = report_payload.get("failed_tests")
+                    s_cnt = report_payload.get("skipped_tests")
+                    e_cnt = report_payload.get("error_count")
+                    terminal_message = (
+                        f"Sandbox finished ({r_fw}: {p_cnt} passed, {f_cnt} failed, "
+                        f"{s_cnt} skipped, {e_cnt} errors) [status={outcome.status}]."
+                    )
+                test_summary = {
+                    "report_status": r_status,
+                    "report_format": report_payload.get("report_format", "none"),
+                    "framework": r_fw,
+                    "total_tests": report_payload.get("total_tests"),
+                    "passed_tests": report_payload.get("passed_tests"),
+                    "failed_tests": report_payload.get("failed_tests"),
+                    "skipped_tests": report_payload.get("skipped_tests"),
+                    "error_count": report_payload.get("error_count"),
+                    "duration_seconds": report_payload.get("duration_seconds"),
+                    "failure_count": len(report_payload.get("failures") or []),
+                    "truncated": bool(report_payload.get("truncated", False)),
+                }
+
             await self._emit_event(
                 run_id=run_id,
                 event_type=terminal_event[0],
                 severity=terminal_event[1],
-                message=(
-                    f"Sandbox finished with status={outcome.status} "
-                    f"(exit_code={outcome.exit_code}, cleanup={outcome.cleanup_status})."
-                ),
+                message=terminal_message,
                 data={
                     "execution_id": outcome.execution_id,
                     "status": outcome.status,
@@ -373,6 +406,7 @@ class SandboxRuntimeManager:
                     "truncated_stderr": outcome.truncated_stderr,
                     "stdout_bytes": outcome.stdout_bytes,
                     "stderr_bytes": outcome.stderr_bytes,
+                    "test_summary": test_summary,
                 },
                 correlation_id=correlation_id,
             )

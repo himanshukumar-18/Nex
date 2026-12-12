@@ -4,7 +4,7 @@
 > - **Isolated Docker Code Sandbox (Step 17 — see [docs/DOCKER_SANDBOX.md](docs/DOCKER_SANDBOX.md))**:
 >   - **Controller Boundary (`apps/sandbox-controller/`)**: Independent internal FastAPI service exclusively managing Docker containers (`X-Internal-Service-Key` auth, strict `extra="forbid"` schemas, no host ports, no Nginx route; zero `/var/run/docker.sock` in Django or FastAPI).
 >   - **Hardened Disposable Runtime (`sandbox-python`, `sandbox-node`) & Reliability (Step 17.3)**: Non-root `10001:10001`, `cap_drop=ALL`, `no-new-privileges`, custom `seccomp.json` (denying `clone3`/`unshare`/`setns` and bitmask-filtering `clone` against all `CLONE_NEW*` flags), `read_only` rootfs, `noexec` tmpfs, `network_mode=none`, `PidsLimit`, memory/CPU/ulimits, immutable `@sha256:` image pinning & complete mTLS validation in production, O(1) bounded multiplexed log streaming (`IncrementalDockerLogDemuxer`), atomic per-user/global concurrency quotas (`SandboxQuotaCoordinator` Redis Lua + controller locks), durable restart recovery (`ExecutionStateStore` + lease-checked `reconcile_orphans`), monotonic state transitions, clean-room `volume-subpath` staging stripping `.git`/`.env*`/`*.pem`/`*.key`/symlinks, empty-by-default `SANDBOX_ENV_ALLOWLIST`, fail-closed host capability probing.
->   - **Full-Stack Integration**: Django `SandboxExecution` model + `SecurityAuditEvent` records (`/api/v1/sandbox/*`, `/api/v1/agent-runs/<id>/sandbox/`, `/api/v1/internal/sandbox/*`), FastAPI `SandboxRuntimeManager` + LangGraph `TestWorkflow`, CLI `nex test --repo <UUID> --dispatch`, React `RunDetailPage` Code Sandbox tab & `sandbox.*` SSE streaming.
+>   - **Full-Stack Integration & Structured Test Intelligence (Step 17.4)**: `sandbox-controller` isolated `/nex-report` JUnit XML parsing (`pytest`, `vitest`, `node_test` + `python_unittest` fallback, `O_NOFOLLOW`/DTD-blocked/byte-capped/secret-scrubbed) producing `StructuredTestReport` (`parsed | missing | malformed | oversized | unavailable` without fabricated counts), Django `SandboxExecution.test_report` (`0002_sandboxexecution_test_report`) + `SecurityAuditEvent` records (`/api/v1/sandbox/*`, `/api/v1/agent-runs/<id>/sandbox/`, `/api/v1/internal/sandbox/*`), FastAPI `SandboxRuntimeManager` + LangGraph `TestWorkflow`, CLI `nex test --repo <UUID> --dispatch`, React `RunDetailPage` Code Sandbox tab (counts, duration, expandable tracebacks) & `sandbox.*` SSE streaming.
 > - **MCP Tool System (Step 16 — see [docs/MCP_TOOL_SYSTEM.md](docs/MCP_TOOL_SYSTEM.md))**:
 >   - **Official Protocol & Transports**: Uses `mcp==1.30.0` + `jsonschema==4.23.0` (`NexMCPClient`, `MCPConnectionManager`) supporting Streamable HTTP, admin-restricted STDIO (`mcp_allow_stdio=false` default), and in-memory `internal_adapter` streams with dedicated single-task `AsyncExitStack` lifecycle cleanup.
 >   - **Dynamic Tool Registry & Prompt-Injection Defense**: `MCPToolRegistry` namespaces tools (`mcp.<slug>.<tool>`), validates JSON Schemas, wraps external descriptions/outputs inside `<untrusted_mcp_content>` tags with secret redaction, and invalidates pending/approved approvals upon `schema_fingerprint` mutations.
@@ -214,14 +214,15 @@ nex - ai software engineer/
 │   │       └── sandbox/                   # Isolated Docker Code Sandbox governance & audit (Step 17)
 │   │           ├── __init__.py
 │   │           ├── apps.py              # AppConfig (apps.sandbox)
-│   │           ├── models.py            # SandboxExecution model (status, cleanup_status, redacted excerpts, security_profile)
+│   │           ├── models.py            # SandboxExecution model (status, cleanup_status, redacted excerpts, test_report, security_profile)
 │   │           ├── serializers.py       # SandboxExecutionSerializer
 │   │           ├── views.py             # Public /api/v1/sandbox/* & /api/v1/agent-runs/<id>/sandbox/ views (IDOR-isolated)
 │   │           ├── internal_views.py    # Internal /api/v1/internal/sandbox/{authorize,executions}/ views
 │   │           ├── urls.py
 │   │           ├── internal_urls.py
 │   │           ├── migrations/
-│   │           │   └── 0001_initial.py  # SandboxExecution schema migration
+│   │           │   ├── 0001_initial.py  # SandboxExecution schema migration
+│   │           │   └── 0002_sandboxexecution_test_report.py  # Step 17.4 structured test_report JSONField migration
 │   │           └── tests/
 │   │               └── test_sandbox_api_and_security.py
 │   │
@@ -294,6 +295,7 @@ nex - ai software engineer/
 │       │   │   │   ├── retriever.py     # Reusable hybrid RAG evidence retriever (<untrusted_file_content> escaping & budget)
 │       │   │   │   └── schemas.py       # Parsed symbols, chunks, dependencies & impact schemas
 │       │   │   ├── state.py             # AgentState TypedDict and make_initial_state
+│       │   │   ├── coding/              # Steps 18.1–18.4 Coding Agent (contracts, lifecycle, boundaries, understanding, analyzer, planner, structure, selector, dependencies, assembler, prompt_builder, generation, patch_builder, nodes, CodingAgentWorkflow)
 │       │   │   └── test_workflow.py     # Step 17 Sandboxed verification LangGraph workflow (TestWorkflow)
 │       │   ├── sandbox/                 # Step 17 / 17.3 Sandbox Controller client, Lua concurrency quotas & orchestration
 │       │   │   ├── __init__.py
@@ -327,6 +329,10 @@ nex - ai software engineer/
 │           ├── test_repo_intelligence.py# AST parser, chunker, indexer reuse/failure, /embed-query/ & impact endpoint tests
 │           ├── test_runtime_events.py   # Runtime event publisher & LLM observability handler tests
 │           ├── test_service_auth.py     # Internal service key authentication & rotation tests
+│           ├── test_coding_agent_context_intelligence.py # Step 18.3 structure, file selection, dependency & context assembly tests
+│           ├── test_coding_agent_foundation.py # Step 18.1 Coding Agent contracts, lifecycle & approval graph tests
+│           ├── test_coding_agent_generation.py # Step 18.4 code generation, prompt builder, patch builder & validator tests
+│           ├── test_coding_agent_planning.py   # Step 18.2 TaskUnderstanding, RepositoryAnalysis, Planner & clarification tests
 │           ├── test_sandbox_runtime.py  # Step 17 SandboxRuntimeManager & TestWorkflow unit tests
 │           ├── test_state_safety.py     # Secret redaction & state safety boundary tests
 │           └── test_workflow_integration.py # LangGraphWorkflow adapter & registry integration tests
@@ -337,9 +343,9 @@ nex - ai software engineer/
 │       ├── app/
 │       │   ├── main.py                  # Lifespan, Docker capability probe & startup orphan reconciliation
 │       │   ├── core/                    # Config, InternalServiceAuthMiddleware, secret-scrubbing logger
-│       │   ├── engine/                  # Contracts, custom seccomp.json, policy engine, clean-room staging, streaming Docker client, durable state store, manager
+│       │   ├── engine/                  # Contracts, custom seccomp.json, policy engine, clean-room staging, streaming Docker client, structured test report parser, durable state store, manager
 │       │   └── api/                     # /health, /health/ready, /api/v1/sandbox/{capabilities,executions,reconcile}
-│       └── tests/                       # Controller unit tests + live Docker containment probes
+│       └── tests/                       # Controller unit, structured test report & live Docker containment suites
 │
 ├── cli/
 │   ├── nex/                             # NEX CLI application package

@@ -5,6 +5,7 @@ import { Routes, Route } from 'react-router-dom';
 import RunDetailPage from '@/pages/RunDetailPage';
 import { renderWithProviders } from './test-utils';
 import { runsApi } from '@/services/runsApi';
+import { sandboxApi } from '@/services/sandboxApi';
 
 vi.mock('@/services/runsApi', () => ({
   runsApi: {
@@ -22,6 +23,12 @@ vi.mock('@/services/runsApi', () => ({
     getRunTelemetry: vi.fn(),
     createStreamTicket: vi.fn(),
     connectRunEventStream: vi.fn(),
+  },
+}));
+
+vi.mock('@/services/sandboxApi', () => ({
+  sandboxApi: {
+    getRunSandboxExecutions: vi.fn(),
   },
 }));
 
@@ -91,6 +98,7 @@ describe('RunDetailPage Component', () => {
     });
     runsApi.createStreamTicket.mockResolvedValue({ ticket: 'stream-ticket-mock' });
     runsApi.connectRunEventStream.mockResolvedValue({ close: vi.fn() });
+    sandboxApi.getRunSandboxExecutions.mockResolvedValue({ executions: [] });
   });
 
   const renderComponent = (runId = 'run-12345678-abcd-0000-0000-000000000000') => {
@@ -219,5 +227,82 @@ describe('RunDetailPage Component', () => {
       expect(screen.getByText(/Syntax analysis crashed/i)).toBeInTheDocument();
       expect(screen.getByText('Recommended Troubleshooting Actions')).toBeInTheDocument();
     });
+  });
+
+  it('renders structured sandbox test counts, expandable failures, and missing report status', async () => {
+    runsApi.getRun.mockResolvedValue({
+      ...mockCompletedRun,
+      command: 'test',
+      status: 'completed',
+      result: { report_type: 'sandbox_test_report' },
+    });
+    sandboxApi.getRunSandboxExecutions.mockResolvedValue({
+      executions: [
+        {
+          execution_id: 'exec-ui-1',
+          runtime_profile: 'python',
+          command_profile: 'pytest',
+          status: 'failed',
+          cleanup_status: 'cleaned',
+          exit_code: 1,
+          duration_ms: 350,
+          workspace_mode: 'read_only',
+          stdout_excerpt: '1 failed, 2 passed, 1 skipped',
+          test_report: {
+            report_status: 'parsed',
+            report_format: 'junit_xml',
+            framework: 'pytest',
+            total_tests: 4,
+            passed_tests: 2,
+            failed_tests: 1,
+            skipped_tests: 1,
+            error_count: 0,
+            duration_seconds: 0.35,
+            truncated: true,
+            failures: [
+              {
+                test_name: 'test_login_guard',
+                test_file: 'tests/test_auth.py:21',
+                error_type: 'AssertionError',
+                message: 'expected 403 got 200',
+                traceback: 'tests/test_auth.py:21: in test_login_guard\n    assert resp.status == 403',
+              },
+            ],
+          },
+        },
+        {
+          execution_id: 'exec-ui-2',
+          runtime_profile: 'node',
+          command_profile: 'vitest',
+          status: 'failed',
+          cleanup_status: 'cleaned',
+          exit_code: 2,
+          workspace_mode: 'read_only',
+          test_report: {
+            report_status: 'missing',
+            report_format: 'junit_xml',
+            framework: 'vitest',
+          },
+        },
+      ],
+    });
+
+    renderComponent(mockCompletedRun.id);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('tab-content-sandbox')).toBeInTheDocument();
+    });
+
+    expect(screen.getByText('REPORT: PARSED')).toBeInTheDocument();
+    expect(screen.getByText('REPORT TRUNCATED')).toBeInTheDocument();
+    expect(screen.getByText('test_login_guard')).toBeInTheDocument();
+    expect(screen.getByText('tests/test_auth.py:21')).toBeInTheDocument();
+    expect(screen.getByText('expected 403 got 200')).toBeInTheDocument();
+    expect(screen.getByText(/Structured test report unavailable \(missing\)/i)).toBeInTheDocument();
+
+    // Traceback hidden until expanded
+    expect(screen.queryByText(/assert resp\.status == 403/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Show Details/i }));
+    expect(screen.getByText(/assert resp\.status == 403/i)).toBeInTheDocument();
   });
 });

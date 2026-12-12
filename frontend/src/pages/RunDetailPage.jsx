@@ -108,6 +108,7 @@ export function RunDetailPage() {
   const [mcpExecutions, setMcpExecutions] = useState([]);
   const [mcpApprovals, setMcpApprovals] = useState([]);
   const [sandboxExecutions, setSandboxExecutions] = useState([]);
+  const [expandedSandboxFailures, setExpandedSandboxFailures] = useState({});
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [approvalNotice, setApprovalNotice] = useState(null);
 
@@ -142,8 +143,10 @@ export function RunDetailPage() {
         if (runData.status === 'fulfilled' && runData.value) {
           setRun(runData.value);
           // Set initial default tab: if completed inspect run, prefer report
-          if (!isRefresh && runData.value.status === 'completed' && runData.value.result) {
+          if (!isRefresh && runData.value.command === 'inspect' && runData.value.status === 'completed' && runData.value.result) {
             setActiveTab('report');
+          } else if (!isRefresh && runData.value.command === 'test' && runData.value.status === 'completed') {
+            setActiveTab('sandbox');
           } else if (!isRefresh && runData.value.status === 'failed') {
             setActiveTab('diagnostics');
           }
@@ -195,7 +198,11 @@ export function RunDetailPage() {
         event_type === 'run.failed' ||
         to_status === 'failed' ||
         event_type === 'run.cancelled' ||
-        to_status === 'cancelled'
+        to_status === 'cancelled' ||
+        event_type === 'sandbox.completed' ||
+        event_type === 'sandbox.failed' ||
+        event_type === 'sandbox.timed_out' ||
+        event_type === 'sandbox.cancelled'
       ) {
         // Re-fetch full run data upon terminal transition to load result or error
         fetchRun(true);
@@ -642,78 +649,217 @@ export function RunDetailPage() {
                 </p>
               ) : (
                 <div className="flex flex-col gap-3">
-                  {sandboxExecutions.map((sx) => (
-                    <div
-                      key={sx.execution_id || sx.id}
-                      className="p-3 bg-bg-secondary border border-border rounded flex flex-col gap-2 text-xs font-mono"
-                    >
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-bold text-accent-primary">
-                            {sx.runtime_profile?.toUpperCase()} / {sx.command_profile}
-                          </span>
-                          <Badge
-                            variant={
-                              sx.status === 'succeeded'
-                                ? 'green'
-                                : sx.status === 'running' || sx.status === 'creating'
-                                ? 'cyan'
-                                : sx.status === 'timed_out'
-                                ? 'yellow'
-                                : 'red'
-                            }
-                            size="sm"
-                          >
-                            {String(sx.status).toUpperCase()}
-                          </Badge>
-                          <Badge variant={sx.cleanup_status === 'cleaned' ? 'default' : 'yellow'} size="sm">
-                            CLEANUP: {String(sx.cleanup_status).toUpperCase()}
-                          </Badge>
-                          {(sx.truncated_stdout || sx.truncated_stderr) && (
-                            <Badge variant="yellow" size="sm">
-                              LOGS TRUNCATED
+                  {sandboxExecutions.map((sx) => {
+                    const tr =
+                      sx.test_report &&
+                      typeof sx.test_report === 'object' &&
+                      Object.keys(sx.test_report).length > 0
+                        ? sx.test_report
+                        : null;
+                    const reportStatus = tr?.report_status || null;
+                    const hasFailures = (tr?.failed_tests || 0) > 0 || (tr?.error_count || 0) > 0;
+                    const reportBadgeVariant =
+                      reportStatus === 'parsed'
+                        ? hasFailures
+                          ? 'red'
+                          : 'green'
+                        : reportStatus === 'unavailable'
+                        ? 'default'
+                        : 'yellow';
+                    const execKey = sx.execution_id || sx.id || 'sbx';
+
+                    return (
+                      <div
+                        key={execKey}
+                        className="p-3 bg-bg-secondary border border-border rounded flex flex-col gap-2.5 text-xs font-mono"
+                      >
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-bold text-accent-primary">
+                              {sx.runtime_profile?.toUpperCase()} / {sx.command_profile}
+                            </span>
+                            <Badge
+                              variant={
+                                sx.status === 'succeeded'
+                                  ? 'green'
+                                  : sx.status === 'running' || sx.status === 'creating'
+                                  ? 'cyan'
+                                  : sx.status === 'timed_out'
+                                  ? 'yellow'
+                                  : 'red'
+                              }
+                              size="sm"
+                            >
+                              {String(sx.status).toUpperCase()}
                             </Badge>
+                            <Badge variant={sx.cleanup_status === 'cleaned' ? 'default' : 'yellow'} size="sm">
+                              CLEANUP: {String(sx.cleanup_status).toUpperCase()}
+                            </Badge>
+                            {reportStatus && (
+                              <Badge variant={reportBadgeVariant} size="sm">
+                                REPORT: {String(reportStatus).toUpperCase()}
+                              </Badge>
+                            )}
+                            {tr?.truncated && (
+                              <Badge variant="yellow" size="sm">
+                                REPORT TRUNCATED
+                              </Badge>
+                            )}
+                            {(sx.truncated_stdout || sx.truncated_stderr) && (
+                              <Badge variant="yellow" size="sm">
+                                LOGS TRUNCATED
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-3 text-text-secondary">
+                            <span>exit={sx.exit_code ?? '—'}</span>
+                            <span>
+                              {tr?.duration_seconds != null
+                                ? `${Number(tr.duration_seconds).toFixed(2)}s`
+                                : sx.duration_ms != null
+                                ? `${Number(sx.duration_ms).toFixed(0)}ms`
+                                : '—'}
+                            </span>
+                          </div>
+                        </div>
+
+                        {tr && (
+                          <div
+                            className="p-2.5 bg-surface-elevated border border-border rounded flex flex-col gap-2"
+                            data-testid="sandbox-structured-report"
+                          >
+                            {reportStatus === 'parsed' ? (
+                              <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-[11px]">
+                                <div className="flex flex-col">
+                                  <span className="text-[10px] text-text-secondary uppercase">Framework</span>
+                                  <span className="font-bold text-text-primary">{tr.framework || sx.command_profile}</span>
+                                </div>
+                                <div className="flex flex-col">
+                                  <span className="text-[10px] text-text-secondary uppercase">Total</span>
+                                  <span className="font-bold text-text-primary">{tr.total_tests ?? '—'}</span>
+                                </div>
+                                <div className="flex flex-col">
+                                  <span className="text-[10px] text-text-secondary uppercase">Passed</span>
+                                  <span className="font-bold text-status-success">{tr.passed_tests ?? 0}</span>
+                                </div>
+                                <div className="flex flex-col">
+                                  <span className="text-[10px] text-text-secondary uppercase">Failed</span>
+                                  <span className={`font-bold ${(tr.failed_tests || 0) > 0 ? 'text-status-danger' : 'text-text-primary'}`}>
+                                    {tr.failed_tests ?? 0}
+                                  </span>
+                                </div>
+                                <div className="flex flex-col">
+                                  <span className="text-[10px] text-text-secondary uppercase">Skipped</span>
+                                  <span className={`font-bold ${(tr.skipped_tests || 0) > 0 ? 'text-status-warning' : 'text-text-primary'}`}>
+                                    {tr.skipped_tests ?? 0}
+                                  </span>
+                                </div>
+                                <div className="flex flex-col">
+                                  <span className="text-[10px] text-text-secondary uppercase">Errors</span>
+                                  <span className={`font-bold ${(tr.error_count || 0) > 0 ? 'text-status-danger' : 'text-text-primary'}`}>
+                                    {tr.error_count ?? 0}
+                                  </span>
+                                </div>
+                              </div>
+                            ) : (
+                              <p className="text-[11px] text-text-secondary">
+                                Structured test report unavailable ({String(reportStatus)}
+                                {tr.parse_error ? `: ${tr.parse_error}` : ''}). Raw output remains available below.
+                              </p>
+                            )}
+
+                            {Array.isArray(tr.failures) && tr.failures.length > 0 && (
+                              <div className="flex flex-col gap-1.5 pt-1 border-t border-border">
+                                <span className="text-[10px] font-bold uppercase text-status-danger">
+                                  Failed Tests ({tr.failures.length})
+                                </span>
+                                {tr.failures.map((failure, idx) => {
+                                  const failureKey = `${execKey}-${idx}`;
+                                  const isExpanded = Boolean(expandedSandboxFailures[failureKey]);
+                                  return (
+                                    <div
+                                      key={failureKey}
+                                      className="p-2 bg-bg-primary border border-status-danger/40 rounded flex flex-col gap-1"
+                                    >
+                                      <div className="flex items-start justify-between gap-2 flex-wrap">
+                                        <div className="flex flex-col gap-0.5">
+                                          <div className="flex items-center gap-1.5 flex-wrap">
+                                            <span className="font-bold text-status-danger">{failure.test_name}</span>
+                                            {failure.error_type && (
+                                              <Badge variant="red" size="sm">
+                                                {failure.error_type}
+                                              </Badge>
+                                            )}
+                                          </div>
+                                          {failure.test_file && (
+                                            <span className="text-[10px] text-text-secondary">{failure.test_file}</span>
+                                          )}
+                                          {failure.message && (
+                                            <span className="text-[11px] text-text-primary">{failure.message}</span>
+                                          )}
+                                        </div>
+                                        {failure.traceback && (
+                                          <button
+                                            type="button"
+                                            aria-expanded={isExpanded}
+                                            onClick={() =>
+                                              setExpandedSandboxFailures((prev) => ({
+                                                ...prev,
+                                                [failureKey]: !prev[failureKey],
+                                              }))
+                                            }
+                                            className="px-2 py-0.5 text-[10px] uppercase border border-border rounded bg-surface-elevated text-accent-secondary hover:border-accent-secondary"
+                                          >
+                                            {isExpanded ? 'Hide Details' : 'Show Details'}
+                                          </button>
+                                        )}
+                                      </div>
+                                      {isExpanded && failure.traceback && (
+                                        <pre className="mt-1 p-2 bg-bg-secondary border border-border rounded overflow-x-auto text-[11px] text-status-danger whitespace-pre-wrap max-h-48">
+                                          {failure.traceback}
+                                        </pre>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap gap-1.5 text-[10px] text-text-secondary">
+                          {sx.image_ref && (
+                            <span className="px-1.5 py-0.5 bg-surface-elevated border border-border rounded">
+                              img:{sx.image_ref}
+                            </span>
                           )}
+                          {sx.security_profile?.seccomp_applied && (
+                            <span className="px-1.5 py-0.5 bg-surface-elevated border border-border rounded">
+                              seccomp:{sx.security_profile.seccomp_mode}
+                            </span>
+                          )}
+                          {sx.security_profile?.apparmor_applied && (
+                            <span className="px-1.5 py-0.5 bg-surface-elevated border border-border rounded">
+                              apparmor
+                            </span>
+                          )}
+                          <span className="px-1.5 py-0.5 bg-surface-elevated border border-border rounded">
+                            mode:{sx.workspace_mode}
+                          </span>
                         </div>
-                        <div className="flex items-center gap-3 text-text-secondary">
-                          <span>exit={sx.exit_code ?? '—'}</span>
-                          <span>
-                            {sx.duration_ms != null ? `${Number(sx.duration_ms).toFixed(0)}ms` : '—'}
-                          </span>
-                        </div>
+                        {sx.stdout_excerpt && (
+                          <pre className="p-2 bg-bg-primary border border-border rounded overflow-x-auto text-[11px] text-text-primary whitespace-pre-wrap max-h-48">
+                            {sx.stdout_excerpt}
+                          </pre>
+                        )}
+                        {sx.stderr_excerpt && (
+                          <pre className="p-2 bg-bg-primary border border-status-danger/40 rounded overflow-x-auto text-[11px] text-status-danger whitespace-pre-wrap max-h-36">
+                            {sx.stderr_excerpt}
+                          </pre>
+                        )}
                       </div>
-                      <div className="flex flex-wrap gap-1.5 text-[10px] text-text-secondary">
-                        {sx.image_ref && (
-                          <span className="px-1.5 py-0.5 bg-surface-elevated border border-border rounded">
-                            img:{sx.image_ref}
-                          </span>
-                        )}
-                        {sx.security_profile?.seccomp_applied && (
-                          <span className="px-1.5 py-0.5 bg-surface-elevated border border-border rounded">
-                            seccomp:{sx.security_profile.seccomp_mode}
-                          </span>
-                        )}
-                        {sx.security_profile?.apparmor_applied && (
-                          <span className="px-1.5 py-0.5 bg-surface-elevated border border-border rounded">
-                            apparmor
-                          </span>
-                        )}
-                        <span className="px-1.5 py-0.5 bg-surface-elevated border border-border rounded">
-                          mode:{sx.workspace_mode}
-                        </span>
-                      </div>
-                      {sx.stdout_excerpt && (
-                        <pre className="p-2 bg-bg-primary border border-border rounded overflow-x-auto text-[11px] text-text-primary whitespace-pre-wrap max-h-48">
-                          {sx.stdout_excerpt}
-                        </pre>
-                      )}
-                      {sx.stderr_excerpt && (
-                        <pre className="p-2 bg-bg-primary border border-status-danger/40 rounded overflow-x-auto text-[11px] text-status-danger whitespace-pre-wrap max-h-36">
-                          {sx.stderr_excerpt}
-                        </pre>
-                      )}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

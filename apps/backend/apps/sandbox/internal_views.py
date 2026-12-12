@@ -24,7 +24,11 @@ from apps.agent_runs.models import AgentRun
 from apps.api.permissions import HasInternalServiceKey
 from apps.audit_logs.models import SecurityAuditEvent
 from apps.repositories.models import Repository
-from apps.sandbox.models import SandboxExecution, scrub_sandbox_text
+from apps.sandbox.models import (
+    SandboxExecution,
+    sanitize_test_report,
+    scrub_sandbox_text,
+)
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
@@ -292,6 +296,7 @@ class InternalSandboxExecutionRecordView(APIView):
             "staged_bytes": int(data.get("staged_bytes") or 0),
             "skipped_files": int(data.get("skipped_files") or 0),
             "duration_ms": data.get("duration_ms"),
+            "test_report": sanitize_test_report(data.get("test_report")),
             "security_profile": sec_profile,
             "error_code": str(data.get("error_code", "") or "")[:64],
             "error_message": scrub_sandbox_text(str(data.get("error_message", "") or ""), max_chars=4096),

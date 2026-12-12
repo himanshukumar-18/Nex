@@ -359,6 +359,11 @@ class StubSecurityWorkflow(_StubWorkflow):
     _command = "security"
 
 
+class StubCodingWorkflow(_StubWorkflow):
+    """Stub for 'coding' — overridden by CodingAgentWorkflow (Step 18.1)."""
+    _command = "coding"
+
+
 # Registry of stub workflows for startup registration
 STUB_WORKFLOWS: dict[str, BaseWorkflow] = {
     "inspect": StubInspectWorkflow(),
@@ -366,4 +371,5 @@ STUB_WORKFLOWS: dict[str, BaseWorkflow] = {
     "fix": StubFixWorkflow(),
     "test": StubTestWorkflow(),
     "security": StubSecurityWorkflow(),
+    "coding": StubCodingWorkflow(),
 }
