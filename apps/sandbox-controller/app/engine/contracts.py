@@ -7,11 +7,14 @@ no caller can smuggle raw Docker Engine options (e.g. `privileged`, `binds`,
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
 class RuntimeProfile(StrEnum):
@@ -30,6 +33,13 @@ class CommandProfile(StrEnum):
 class WorkspaceMode(StrEnum):
     READ_ONLY = "read_only"
     ISOLATED_RW = "isolated_rw"
+
+
+class WorkspaceSource(StrEnum):
+    """Selects canonical checkout (`/workspaces`) or Coding Agent run workspace (`/coding-workspaces`)."""
+
+    CANONICAL = "canonical"
+    CODING_WORKSPACE = "coding_workspace"
 
 
 class SandboxStatus(StrEnum):
@@ -111,6 +121,8 @@ class SandboxExecutionRequest(BaseModel):
     extra_args: list[str] = Field(default_factory=list, max_length=16)
     target_path: str = Field(default="", max_length=256)
     workspace_mode: WorkspaceMode = Field(default=WorkspaceMode.READ_ONLY)
+    workspace_source: WorkspaceSource = Field(default=WorkspaceSource.CANONICAL)
+    coding_run_id: str = Field(default="", max_length=64)
     timeout_seconds: int = Field(default=60, ge=1, le=300)
     memory_mb: int = Field(default=512, ge=64, le=2048)
     cpu_cores: float = Field(default=1.0, gt=0.1, le=2.0)
@@ -129,6 +141,37 @@ class SandboxExecutionRequest(BaseModel):
         if any(p in (".", "..") for p in parts):
             raise ValueError("target_path must not contain traversal segments.")
         return "/".join(parts)
+
+    @field_validator("coding_run_id", mode="before")
+    @classmethod
+    def sanitize_coding_run_id(cls, v: Any) -> str:
+        raw = str(v or "").strip()
+        if not raw:
+            return ""
+        if not _SAFE_RUN_ID_RE.fullmatch(raw):
+            raise ValueError("coding_run_id must match safe identifier rules.")
+        return raw
+
+    @model_validator(mode="after")
+    def validate_coding_workspace_binding(self) -> SandboxExecutionRequest:
+        if self.workspace_source == WorkspaceSource.CODING_WORKSPACE:
+            if not self.coding_run_id:
+                raise ValueError(
+                    "coding_run_id is required when workspace_source is 'coding_workspace'."
+                )
+            if self.coding_run_id != self.run_id.strip():
+                raise ValueError(
+                    "coding_run_id must match run_id for coding workspace execution."
+                )
+            if self.workspace_mode != WorkspaceMode.READ_ONLY:
+                raise ValueError(
+                    "workspace_mode must be 'read_only' when staging a coding workspace."
+                )
+        elif self.coding_run_id:
+            raise ValueError(
+                "coding_run_id is only allowed when workspace_source is 'coding_workspace'."
+            )
+        return self
 
 
 class SecurityProfileSummary(BaseModel):

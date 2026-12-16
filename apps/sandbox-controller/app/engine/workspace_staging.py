@@ -10,6 +10,7 @@ the shared Docker staging volume (`VolumeOptions.Subpath`).
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from app.core.config import Settings
-from app.engine.contracts import WorkspaceMode
+from app.engine.contracts import WorkspaceMode, WorkspaceSource
 from app.engine.policy import SANDBOX_GID, SANDBOX_UID, SandboxPolicyError
 
 REPORT_STAGING_DIR_NAME = ".reports"
@@ -28,6 +29,7 @@ _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.IGNORECASE,
 )
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
     {
@@ -48,6 +50,9 @@ EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
         ".aws",
         ".gnupg",
         ".nex",
+        ".nex-meta",
+        ".meta",
+        ".locks",
     }
 )
 
@@ -110,6 +115,37 @@ def _validate_safe_execution_id(execution_id: str) -> str:
     return execution_id
 
 
+def _descend_safe_target_dir(base_dir: Path, target_path: str) -> Path:
+    """Descend optional relative POSIX directory without traversing symlinks."""
+    if not target_path:
+        return base_dir
+
+    cursor = base_dir
+    for seg in [p for p in target_path.split("/") if p]:
+        if seg in (".", "..") or "\\" in seg or "\x00" in seg:
+            raise SandboxPolicyError("SANDBOX_PATH_TRAVERSAL", "Invalid target_path segment.")
+        cursor = cursor / seg
+        if cursor.is_symlink():
+            raise SandboxPolicyError(
+                "SANDBOX_SYMLINK_VIOLATION",
+                "Symlink encountered along sandbox target_path.",
+            )
+
+    if not cursor.exists() or not cursor.is_dir():
+        raise SandboxPolicyError(
+            "SANDBOX_TARGET_NOT_FOUND",
+            "Target directory does not exist inside authorized repository workspace.",
+        )
+
+    final_resolved = cursor.resolve()
+    if not final_resolved.is_relative_to(base_dir):
+        raise SandboxPolicyError(
+            "SANDBOX_WORKSPACE_ESCAPE",
+            "Resolved target_path escapes authorized repository workspace.",
+        )
+    return final_resolved
+
+
 def resolve_source_repository_path(
     *,
     workspace_root: Path,
@@ -124,6 +160,11 @@ def resolve_source_repository_path(
             "Repository identifier must be a valid canonical UUID.",
         )
 
+    if workspace_root.is_symlink():
+        raise SandboxPolicyError(
+            "SANDBOX_SYMLINK_VIOLATION",
+            "Workspace confinement root must not be a symlink.",
+        )
     root_resolved = workspace_root.resolve()
     repo_candidate = root_resolved / repo_uuid
     if not repo_candidate.exists():
@@ -144,34 +185,114 @@ def resolve_source_repository_path(
             "Repository path escapes workspace confinement root.",
         )
 
-    if not target_path:
-        return repo_resolved
+    return _descend_safe_target_dir(repo_resolved, target_path)
 
-    # Verify every intermediate segment is free of symlinks before descent.
-    cursor = repo_resolved
-    for seg in [p for p in target_path.split("/") if p]:
-        if seg in (".", "..") or "\\" in seg or "\x00" in seg:
-            raise SandboxPolicyError("SANDBOX_PATH_TRAVERSAL", "Invalid target_path segment.")
-        cursor = cursor / seg
-        if cursor.is_symlink():
-            raise SandboxPolicyError(
-                "SANDBOX_SYMLINK_VIOLATION",
-                "Symlink encountered along sandbox target_path.",
-            )
 
-    if not cursor.exists() or not cursor.is_dir():
+def resolve_coding_run_source_path(
+    *,
+    coding_workspace_root: Path,
+    repository_id: str,
+    coding_run_id: str,
+    user_id: str,
+    target_path: str,
+) -> Path:
+    """Resolve `<coding_workspace_root>/<repo_uuid>/<run_id>` after strict `.meta` verification."""
+    repo_uuid = repository_id.strip().lower()
+    if not _UUID_RE.fullmatch(repo_uuid):
         raise SandboxPolicyError(
-            "SANDBOX_TARGET_NOT_FOUND",
-            "Target directory does not exist inside authorized repository workspace.",
+            "SANDBOX_INVALID_REPOSITORY_ID",
+            "Repository identifier must be a valid canonical UUID.",
+        )
+    safe_run_id = (coding_run_id or "").strip()
+    if not safe_run_id or not _SAFE_RUN_ID_RE.fullmatch(safe_run_id):
+        raise SandboxPolicyError(
+            "SANDBOX_INVALID_RUN_ID",
+            "Coding workspace run identifier is invalid.",
+        )
+    actor_user_id = (user_id or "").strip()
+    if not actor_user_id:
+        raise SandboxPolicyError(
+            "SANDBOX_WORKSPACE_UNAUTHORIZED",
+            "User identity is required to resolve a coding workspace.",
         )
 
-    final_resolved = cursor.resolve()
-    if not final_resolved.is_relative_to(repo_resolved):
+    if coding_workspace_root.is_symlink() or not coding_workspace_root.exists():
+        raise SandboxPolicyError(
+            "SANDBOX_WORKSPACE_NOT_FOUND",
+            "Coding workspace root is missing or unsafe.",
+        )
+    root_resolved = coding_workspace_root.resolve()
+
+    meta_root = root_resolved / ".meta"
+    meta_repo_dir = meta_root / repo_uuid
+    meta_file = meta_repo_dir / f"{safe_run_id}.json"
+    if (
+        meta_root.is_symlink()
+        or meta_repo_dir.is_symlink()
+        or meta_file.is_symlink()
+        or not meta_file.exists()
+    ):
+        raise SandboxPolicyError(
+            "SANDBOX_WORKSPACE_UNAUTHORIZED",
+            "Coding workspace metadata is missing or invalid.",
+        )
+    try:
+        fd = os.open(meta_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            meta_data = json.loads(fh.read())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise SandboxPolicyError(
+            "SANDBOX_WORKSPACE_UNAUTHORIZED",
+            "Failed reading coding workspace metadata safely.",
+        ) from exc
+
+    if not isinstance(meta_data, dict):
+        raise SandboxPolicyError(
+            "SANDBOX_WORKSPACE_UNAUTHORIZED",
+            "Invalid coding workspace metadata payload.",
+        )
+    if (
+        str(meta_data.get("repository_id", "")).strip().lower() != repo_uuid
+        or str(meta_data.get("user_id", "")).strip() != actor_user_id
+        or str(meta_data.get("agent_run_id", "")).strip() != safe_run_id
+    ):
+        raise SandboxPolicyError(
+            "SANDBOX_WORKSPACE_UNAUTHORIZED",
+            "Coding workspace metadata does not match the authorized user, repository, and run.",
+        )
+
+    repo_dir = root_resolved / repo_uuid
+    if repo_dir.is_symlink() or not repo_dir.exists() or not repo_dir.is_dir():
+        raise SandboxPolicyError(
+            "SANDBOX_WORKSPACE_NOT_FOUND",
+            f"Coding workspace repository directory for '{repo_uuid}' is unavailable.",
+        )
+    repo_resolved = repo_dir.resolve()
+    if not repo_resolved.is_relative_to(root_resolved) or repo_resolved == root_resolved:
         raise SandboxPolicyError(
             "SANDBOX_WORKSPACE_ESCAPE",
-            "Resolved target_path escapes authorized repository workspace.",
+            "Coding workspace repository escapes confinement root.",
         )
-    return final_resolved
+    run_dir = repo_resolved / safe_run_id
+    if run_dir.is_symlink():
+        raise SandboxPolicyError(
+            "SANDBOX_SYMLINK_VIOLATION",
+            "Coding run workspace directory must not be a symlink.",
+        )
+    if not run_dir.exists() or not run_dir.is_dir():
+        raise SandboxPolicyError(
+            "SANDBOX_WORKSPACE_NOT_FOUND",
+            f"Authorized coding workspace for run '{safe_run_id}' does not exist.",
+        )
+
+    run_resolved = run_dir.resolve()
+    if not run_resolved.is_relative_to(repo_resolved) or run_resolved == repo_resolved:
+        raise SandboxPolicyError(
+            "SANDBOX_WORKSPACE_ESCAPE",
+            "Coding run workspace escapes repository confinement root.",
+        )
+
+    return _descend_safe_target_dir(run_resolved, target_path)
 
 
 def stage_clean_workspace(
@@ -181,14 +302,31 @@ def stage_clean_workspace(
     target_path: str,
     workspace_mode: WorkspaceMode,
     settings: Settings,
+    user_id: str = "",
+    workspace_source: WorkspaceSource = WorkspaceSource.CANONICAL,
+    coding_run_id: str = "",
 ) -> StagedWorkspace:
     """Copy filtered, quota-bounded files into isolated `/sandbox-staging/<execution_id>`."""
     safe_exec_id = _validate_safe_execution_id(execution_id)
-    src_root = resolve_source_repository_path(
-        workspace_root=Path(settings.sandbox_workspace_root),
-        repository_id=repository_id,
-        target_path=target_path,
-    )
+    if workspace_source == WorkspaceSource.CODING_WORKSPACE:
+        if workspace_mode != WorkspaceMode.READ_ONLY:
+            raise SandboxPolicyError(
+                "SANDBOX_POLICY_VIOLATION",
+                "Coding workspace staging must use read_only workspace_mode.",
+            )
+        src_root = resolve_coding_run_source_path(
+            coding_workspace_root=Path(settings.sandbox_coding_workspace_root),
+            repository_id=repository_id,
+            coding_run_id=coding_run_id,
+            user_id=user_id,
+            target_path=target_path,
+        )
+    else:
+        src_root = resolve_source_repository_path(
+            workspace_root=Path(settings.sandbox_workspace_root),
+            repository_id=repository_id,
+            target_path=target_path,
+        )
 
     staging_base = Path(settings.sandbox_staging_dir)
     staging_base.mkdir(parents=True, exist_ok=True)

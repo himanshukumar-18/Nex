@@ -138,6 +138,38 @@ class SecurityAuditEvent(BaseModel):
             "sandbox_cleanup_failed",
             "Sandbox Cleanup Failed",
         )
+        CODING_WORKSPACE_AUTHORIZED = (
+            "coding_workspace_authorized",
+            "Coding Workspace Authorized",
+        )
+        CODING_WORKSPACE_DENIED = (
+            "coding_workspace_denied",
+            "Coding Workspace Denied",
+        )
+        CODING_FILE_OPERATION_APPLIED = (
+            "coding_file_operation_applied",
+            "Coding File Operation Applied",
+        )
+        CODING_FILE_OPERATION_FAILED = (
+            "coding_file_operation_failed",
+            "Coding File Operation Failed",
+        )
+        CODING_REVIEW_SUBMITTED = (
+            "coding_review_submitted",
+            "Coding Review Submitted",
+        )
+        CODING_DELIVERY_APPROVED = (
+            "coding_delivery_approved",
+            "Coding Delivery Approved",
+        )
+        CODING_GIT_OPERATION_EXECUTED = (
+            "coding_git_operation_executed",
+            "Coding Git Operation Executed",
+        )
+        CODING_GIT_OPERATION_FAILED = (
+            "coding_git_operation_failed",
+            "Coding Git Operation Failed",
+        )
 
     event_type = models.CharField(
         max_length=64,

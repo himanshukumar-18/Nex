@@ -9,7 +9,7 @@ or missing settings.
 import json
 from typing import Annotated, Any, Literal
 
-from pydantic import SecretStr, field_validator
+from pydantic import SecretStr, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -219,6 +219,11 @@ class Settings(BaseSettings):
     mcp_docker_proxy_url: str | None = None
     mcp_browser_allowed_domains: Annotated[list[str], NoDecode] = []
     nex_workspace_root: str = "/workspaces"
+    # Step 18.5 — Controlled Coding Agent Writable Workspace Root
+    nex_coding_workspace_root: str = "/coding-workspaces"
+    nex_coding_workspace_max_files: int = 5000
+    nex_coding_workspace_max_bytes: int = 100 * 1024 * 1024
+    coding_patch_approval_ttl_seconds: int = 900
 
     # ---------------------------------------------------------------------------
     # Step 17 — Isolated Docker Code Sandbox Client Configuration
@@ -396,16 +401,17 @@ class Settings(BaseSettings):
             raise ValueError("MCP_DOCKER_PROXY_URL must start with http:// or https://")
         return v
 
-    @field_validator("nex_workspace_root")
+    @field_validator("nex_workspace_root", "nex_coding_workspace_root")
     @classmethod
-    def validate_nex_workspace_root(cls, v: str) -> str:
+    def validate_nex_workspace_root(cls, v: str, info: ValidationInfo) -> str:
+        field_label = (info.field_name or "NEX_WORKSPACE_ROOT").upper()
         clean = (v or "").strip()
         if not clean or "\x00" in clean or ".." in clean or not clean.startswith("/"):
-            raise ValueError("NEX_WORKSPACE_ROOT must be an absolute path without '..' segments")
+            raise ValueError(f"{field_label} must be an absolute path without '..' segments")
         norm = clean.rstrip("/") or "/"
         for forbidden in ("/", "/etc", "/proc", "/sys", "/root", "/run/secrets", "/var/run", "/boot", "/dev"):
             if norm == forbidden or (forbidden != "/" and norm.startswith(f"{forbidden}/")):
-                raise ValueError(f"NEX_WORKSPACE_ROOT cannot target restricted path '{forbidden}'")
+                raise ValueError(f"{field_label} cannot target restricted path '{forbidden}'")
         return norm
 
     @field_validator("mcp_max_response_bytes", "mcp_max_schema_bytes")

@@ -10,19 +10,39 @@ NEX subsystems without duplicating or weakening existing security boundaries:
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable
 from typing import Any
 
+import httpx
 from app.agents.coding.contracts import (
     ChangeValidationStatus,
     CodeChange,
     CodingTask,
+    FileOperationResult,
+    GeneratedCodeArtifact,
+    PatchApprovalRecord,
     RepositoryContextRef,
+    WorkspaceOperationAudit,
+    WorkspaceOperationBatch,
+    WorkspaceVerificationReport,
     validate_safe_relative_path,
+)
+from app.agents.coding.file_ops import (
+    ControlledFileOperationsEngine,
+    WorkspaceVerifier,
+)
+from app.agents.coding.workspace import (
+    RepositoryWorkspaceManager,
+    WorkspaceDescriptor,
+    compute_workspace_inventory_hashes,
 )
 from app.agents.repo_intelligence.retriever import (
     RetrievalBundle,
     retrieve_repository_evidence,
 )
+from app.core.config import Settings
+from app.core.config import settings as global_settings
 from app.mcp.contracts import MCPPolicyContext, MCPToolCallRequest, MCPToolCallResult
 from app.mcp.policy import MCPPolicyEngine, mcp_policy_engine
 from app.sandbox.contracts import (
@@ -104,8 +124,33 @@ class MCPToolBoundary:
         return await self._policy.execute_tool(req)
 
 
+logger = logging.getLogger("agent_runtime.agents.coding.boundaries")
+
+
 class ControlledCodeEditBoundary:
-    """Enforces workspace confinement and sensitive-file protection on CodeChange objects."""
+    """Authoritative controlled repository write boundary (Steps 18.1 – 18.5).
+
+    Routes all file modifications through `RepositoryWorkspaceManager`,
+    `PatchApprovalValidator`, `ControlledFileOperationsEngine`, and `WorkspaceVerifier`.
+    """
+
+    def __init__(
+        self,
+        *,
+        workspace_manager: RepositoryWorkspaceManager | None = None,
+        operations_engine: ControlledFileOperationsEngine | None = None,
+        verifier: WorkspaceVerifier | None = None,
+        cfg: Settings | None = None,
+        backend_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._cfg = cfg or global_settings
+        self._workspace_manager = workspace_manager or RepositoryWorkspaceManager(
+            cfg=self._cfg,
+            backend_transport=backend_transport,
+        )
+        self._engine = operations_engine or ControlledFileOperationsEngine()
+        self._verifier = verifier or WorkspaceVerifier()
+        self._backend_transport = backend_transport
 
     def validate_change(self, change: CodeChange) -> CodeChange:
         validate_safe_relative_path(
@@ -117,16 +162,147 @@ class ControlledCodeEditBoundary:
             update={"validation_status": ChangeValidationStatus.VALIDATED}
         )
 
+    async def apply_operation_batch(
+        self,
+        *,
+        task: CodingTask,
+        actor_user_id: str,
+        artifact: GeneratedCodeArtifact,
+        approval: PatchApprovalRecord,
+        batch_id: str,
+        expected_base_revision: str = "",
+        consumed_approval_ids: list[str] | None = None,
+        prior_results_by_idempotency: dict[str, FileOperationResult] | None = None,
+        rollback_on_failure: bool = True,
+        cancellation_check: Callable[[], bool] | None = None,
+        correlation_id: str = "",
+    ) -> tuple[
+        WorkspaceDescriptor,
+        WorkspaceOperationBatch,
+        list[WorkspaceOperationAudit],
+        WorkspaceVerificationReport | None,
+        list[str],
+    ]:
+        """Authorize, lock, validate, apply approved patch batch, and verify workspace."""
+        batch = self._engine.build_operation_batch(
+            batch_id=batch_id,
+            task=task,
+            artifact=artifact,
+            approval=approval,
+        )
+        async with self._workspace_manager.acquire_session(
+            task=task,
+            actor_user_id=actor_user_id,
+            expected_base_revision=expected_base_revision,
+            correlation_id=correlation_id,
+        ) as descriptor:
+            pre_inventory = compute_workspace_inventory_hashes(descriptor.workspace_path)
+            completed_batch, audits, errs = self._engine.execute_batch(
+                batch=batch,
+                workspace=descriptor,
+                task=task,
+                actor_user_id=actor_user_id,
+                artifact=artifact,
+                approval=approval,
+                consumed_approval_ids=consumed_approval_ids,
+                prior_results_by_idempotency=prior_results_by_idempotency,
+                rollback_on_failure=rollback_on_failure,
+                cancellation_check=cancellation_check,
+            )
+            verification = self._verifier.verify(
+                workspace=descriptor,
+                batch=completed_batch,
+                pre_inventory_hashes=pre_inventory,
+            )
+            return descriptor, completed_batch, audits, verification, errs
+
+    async def persist_operation_audits(
+        self,
+        *,
+        task: CodingTask,
+        actor_user_id: str,
+        audits: list[WorkspaceOperationAudit],
+        correlation_id: str = "",
+    ) -> bool:
+        """Forward sanitized operation audit records to Django internal audit endpoint."""
+        if not audits:
+            return True
+        headers = {
+            "X-Internal-Service-Key": self._cfg.internal_service_secret,
+            "Accept": "application/json",
+        }
+        if correlation_id:
+            headers["X-Correlation-ID"] = correlation_id[:64]
+        payload = {
+            "user_id": actor_user_id,
+            "repository_id": task.repository_id,
+            "agent_run_id": task.agent_run_id,
+            "correlation_id": correlation_id[:64],
+            "operations": [
+                {
+                    "operation_id": a.operation_id,
+                    "task_id": a.task_id,
+                    "file_path": a.file_path,
+                    "operation": a.operation.value,
+                    "approval_status": a.approval_status.value,
+                    "approval_ref": a.approval_ref,
+                    "patch_ref": a.patch_ref,
+                    "patch_hash": a.patch_hash,
+                    "previous_hash": a.previous_hash,
+                    "resulting_hash": a.resulting_hash,
+                    "status": a.status.value,
+                    "error_code": a.error_code,
+                    "error_summary": a.error_summary,
+                }
+                for a in audits
+            ],
+        }
+        try:
+            async with httpx.AsyncClient(
+                base_url=self._cfg.backend_url,
+                timeout=self._cfg.backend_timeout_seconds,
+                transport=self._backend_transport,
+            ) as client:
+                resp = await client.post(
+                    "/api/v1/internal/repositories/workspace/operations/audit/",
+                    json=payload,
+                    headers=headers,
+                )
+            return resp.status_code < 400
+        except Exception as exc:
+            logger.warning("Non-fatal coding audit persistence failure: %s", type(exc).__name__)
+            return False
+
     async def apply_changes(
         self,
         *,
         task: CodingTask,
-        changes: list[CodeChange],
+        actor_user_id: str,
+        artifact: GeneratedCodeArtifact,
+        approval: PatchApprovalRecord,
+        batch_id: str = "batch-default",
     ) -> list[CodeChange]:
-        """Future Step 18.2+ execution inside isolated writable sandbox workspace."""
-        raise NotImplementedError(
-            "Controlled code mutation is deferred to Step 18.2+ inside an isolated sandbox."
+        """Controlled edit boundary delegating directly to apply_operation_batch."""
+        _, completed_batch, _, _, _ = await self.apply_operation_batch(
+            task=task,
+            actor_user_id=actor_user_id,
+            artifact=artifact,
+            approval=approval,
+            batch_id=batch_id,
         )
+        return [
+            CodeChange(
+                file_path=r.file_path,
+                operation=r.operation,
+                change_summary=f"Status: {r.status.value}",
+                validation_status=(
+                    ChangeValidationStatus.APPLIED
+                    if r.status.value == "applied"
+                    else ChangeValidationStatus.REJECTED
+                ),
+            )
+            for r in completed_batch.results
+        ]
 
 
 class DockerSandboxBoundary:

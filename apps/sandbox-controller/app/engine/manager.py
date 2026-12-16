@@ -808,6 +808,9 @@ class SandboxExecutionManager:
                     target_path=req.target_path,
                     workspace_mode=req.workspace_mode,
                     settings=self._settings,
+                    user_id=req.user_id,
+                    workspace_source=req.workspace_source,
+                    coding_run_id=req.coding_run_id,
                 )
                 staged_ok = True
                 staged_report = (

@@ -12,12 +12,14 @@ from apps.agent_runs.views import (
     AgentRunApproveView,
     AgentRunCancelView,
     AgentRunContextUploadView,
+    AgentRunDeliveryView,
     AgentRunDetailView,
     AgentRunDispatchView,
     AgentRunEventsListView,
     AgentRunEventsStreamView,
     AgentRunListCreateView,
     AgentRunMetricsView,
+    AgentRunReviewView,
     AgentRunStreamTicketView,
     AgentRunTelemetryView,
 )
@@ -38,6 +40,9 @@ urlpatterns = [
     path("<uuid:id>/cancel/", AgentRunCancelView.as_view(), name="agent-run-cancel"),
     # Resolve human approval (approve or reject)
     path("<uuid:id>/approve/", AgentRunApproveView.as_view(), name="agent-run-approve"),
+    # Step 18.7 Developer review & controlled Git delivery
+    path("<uuid:id>/review/", AgentRunReviewView.as_view(), name="agent-run-review"),
+    path("<uuid:id>/delivery/", AgentRunDeliveryView.as_view(), name="agent-run-delivery"),
     # Dispatch a queued run for execution
     path("<uuid:id>/dispatch/", AgentRunDispatchView.as_view(), name="agent-run-dispatch"),
     # Historical events list

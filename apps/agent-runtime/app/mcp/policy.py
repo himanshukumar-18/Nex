@@ -470,6 +470,10 @@ class MCPPolicyEngine:
             raise MCPPolicyDeniedError(
                 f"Built-in '{adapter_lower}' MCP adapter requires an authorized repository context."
             )
+        if adapter_lower == "coding_workspace" and (not auth_user_id or not auth_run_id):
+            raise MCPPolicyDeniedError(
+                "Coding workspace MCP adapter requires authorized user_id, repository_id, and AgentRun context."
+            )
         if adapter_lower == "github" and tool_name == "get_repository_intelligence" and not auth_run_id:
             raise MCPPolicyDeniedError(
                 "GitHub repository intelligence MCP tool requires an authorized AgentRun context."
@@ -572,7 +576,8 @@ class MCPPolicyEngine:
             if (
                 srv_cfg is not None
                 and srv_cfg.transport == MCPTransportType.INTERNAL_ADAPTER
-                and (srv_cfg.adapter_name or "").strip().lower() in ("github", "filesystem")
+                and (srv_cfg.adapter_name or "").strip().lower()
+                in ("github", "filesystem", "coding_workspace")
                 and self._manager.is_managed_builtin(tool.server_id)
             ):
                 target_server_id = await self._prepare_scoped_builtin_server(

@@ -29,9 +29,15 @@ _UUID_RE = re.compile(
 _SENSITIVE_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(^|/)\.git(/|$)", re.IGNORECASE),
     re.compile(r"(^|/)\.env($|\.)", re.IGNORECASE),
-    re.compile(r"\.(pem|key|p12|pfx|jks)$", re.IGNORECASE),
-    re.compile(r"(^|/)(id_rsa|id_ed25519|secrets)(/|$|\.)", re.IGNORECASE),
-    re.compile(r"(^|/)\.(npmrc|pypirc|netrc|git-credentials)$", re.IGNORECASE),
+    re.compile(r"\.(pem|key|p12|pfx|jks|keystore|kdbx)$", re.IGNORECASE),
+    re.compile(
+        r"(^|/)(id_rsa|id_ed25519|id_ecdsa|id_dsa|secrets|\.ssh|\.aws|\.gnupg|\.nex|\.nex-meta)(/|$|\.)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(^|/)(\.(npmrc|pypirc|netrc|git-credentials)|credentials\.json|.*service[_-]?account.*\.json|firebase.*adminsdk.*\.json)$",
+        re.IGNORECASE,
+    ),
 )
 
 
@@ -208,6 +214,7 @@ class CodingTask(BaseModel):
     user_id: str = Field(min_length=1, max_length=128)
     instruction: str = Field(min_length=1, max_length=16_000)
     target_path: str = Field(default="", max_length=1024)
+    commit_sha: str = Field(default="", max_length=128)
     task_status: CodingTaskStatus = CodingTaskStatus.SUBMITTED
     max_iterations: int = Field(default=3, ge=1, le=10)
     created_at: datetime = Field(default_factory=_utcnow)
@@ -528,6 +535,584 @@ class RepositoryContextPackage(BaseModel):
 
 MAX_GENERATED_CONTENT_BYTES = 128 * 1024
 MAX_PATCH_CONTENT_BYTES = 128 * 1024
+MAX_OPERATION_BATCH_SIZE = 50
+MAX_FILE_OPERATION_BYTES = MAX_GENERATED_CONTENT_BYTES
+
+
+class FileOperationStatus(StrEnum):
+    """Per-file controlled workspace operation outcome (Step 18.5)."""
+
+    PENDING = "pending"
+    APPLIED = "applied"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+    REJECTED = "rejected"
+    ROLLED_BACK = "rolled_back"
+
+
+class BatchOperationStatus(StrEnum):
+    """Overall status for a controlled workspace operation batch (Step 18.5)."""
+
+    PENDING = "pending"
+    SUCCEEDED = "succeeded"
+    PARTIAL_FAILURE = "partial_failure"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    ROLLED_BACK = "rolled_back"
+
+
+class ApprovalScope(StrEnum):
+    """Explicit scope preventing plan, patch, and delivery approvals from crossing boundaries."""
+
+    PLAN = "plan"
+    PATCH = "patch"
+    DELIVERY = "delivery"
+
+
+class RiskSensitiveCategory(StrEnum):
+    """High-risk repository change classifications requiring explicit approval."""
+
+    FILE_DELETION = "file_deletion"
+    DATABASE_MIGRATION = "database_migration"
+    DEPENDENCY_MANIFEST = "dependency_manifest"
+    LOCKFILE = "lockfile"
+    CI_CD_CONFIG = "ci_cd_config"
+    AUTH_AUTHORIZATION = "auth_authorization"
+    INFRASTRUCTURE_CONFIG = "infrastructure_config"
+
+
+class PatchApprovalRecord(BaseModel):
+    """Bound human approval artifact authorizing specific repository file mutations."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    approval_id: str = Field(min_length=1, max_length=64)
+    approval_scope: ApprovalScope = ApprovalScope.PATCH
+    user_id: str = Field(min_length=1, max_length=128)
+    repository_id: str = Field(min_length=36, max_length=64)
+    agent_run_id: str = Field(min_length=1, max_length=64)
+    task_id: str = Field(min_length=1, max_length=64)
+    plan_id: str = Field(min_length=1, max_length=64)
+    artifact_id: str = Field(min_length=1, max_length=64)
+    approved: bool
+    approved_change_hashes: dict[str, str] = Field(default_factory=dict)
+    approved_base_hashes: dict[str, str] = Field(default_factory=dict)
+    risk_sensitive_categories: list[RiskSensitiveCategory] = Field(default_factory=list)
+    explicit_risk_acknowledged: bool = False
+    allow_deletions: bool = False
+    actor_id: str = Field(min_length=1, max_length=128)
+    reason: str = Field(default="", max_length=1000)
+    decided_at: datetime = Field(default_factory=_utcnow)
+    expires_at: datetime | None = None
+    revoked: bool = False
+
+    @field_validator("repository_id")
+    @classmethod
+    def validate_patch_approval_repo(cls, v: str) -> str:
+        clean = v.strip().lower()
+        if not _UUID_RE.fullmatch(clean):
+            raise ValueError("repository_id must be a canonical UUID.")
+        return clean
+
+
+class FileOperationRequest(BaseModel):
+    """Controlled, validated repository workspace write request (Step 18.5)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operation_id: str = Field(min_length=1, max_length=64)
+    task_id: str = Field(min_length=1, max_length=64)
+    agent_run_id: str = Field(min_length=1, max_length=64)
+    repository_id: str = Field(min_length=36, max_length=64)
+    change_id: str = Field(min_length=1, max_length=64)
+    file_path: str = Field(min_length=1, max_length=1024)
+    operation: CodeChangeOperation
+    patch_ref: str = Field(min_length=1, max_length=128)
+    patch_hash: str = Field(min_length=16, max_length=128)
+    generated_content: str = Field(default="", max_length=MAX_FILE_OPERATION_BYTES)
+    patch_content: str = Field(min_length=1, max_length=MAX_PATCH_CONTENT_BYTES)
+    expected_base_hash: str = Field(default="", max_length=128)
+    approval_ref: str = Field(min_length=1, max_length=128)
+    idempotency_key: str = Field(min_length=1, max_length=128)
+
+    @field_validator("repository_id")
+    @classmethod
+    def validate_op_repo(cls, v: str) -> str:
+        clean = v.strip().lower()
+        if not _UUID_RE.fullmatch(clean):
+            raise ValueError("repository_id must be a canonical UUID.")
+        return clean
+
+    @field_validator("file_path")
+    @classmethod
+    def validate_op_path(cls, v: str) -> str:
+        return validate_safe_relative_path(v, allow_empty=False, reject_sensitive=True)
+
+    @field_validator("generated_content", "patch_content")
+    @classmethod
+    def validate_no_nul_bytes(cls, v: str) -> str:
+        if "\x00" in v:
+            raise ValueError("File operation content or patch must not contain NUL bytes.")
+        return v
+
+
+class FileOperationResult(BaseModel):
+    """Accurate outcome of a single controlled repository file operation (Step 18.5)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operation_id: str
+    change_id: str
+    file_path: str
+    operation: CodeChangeOperation
+    status: FileOperationStatus
+    previous_hash: str = ""
+    resulting_hash: str = ""
+    bytes_written: int = Field(default=0, ge=0)
+    idempotency_key: str = ""
+    reused_idempotent_result: bool = False
+    rolled_back: bool = False
+    error_code: str = ""
+    error_summary: str = Field(default="", max_length=1000)
+
+
+class WorkspaceOperationBatch(BaseModel):
+    """Bounded batch of controlled repository workspace mutations (Step 18.5)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    batch_id: str = Field(min_length=1, max_length=64)
+    task_id: str = Field(min_length=1, max_length=64)
+    repository_id: str = Field(min_length=36, max_length=64)
+    agent_run_id: str = Field(min_length=1, max_length=64)
+    operations: list[FileOperationRequest] = Field(
+        default_factory=list,
+        max_length=MAX_OPERATION_BATCH_SIZE,
+    )
+    results: list[FileOperationResult] = Field(default_factory=list)
+    batch_status: BatchOperationStatus = BatchOperationStatus.PENDING
+    rollback_attempted: bool = False
+    rollback_succeeded: bool = False
+    created_at: datetime = Field(default_factory=_utcnow)
+    completed_at: datetime | None = None
+
+    @field_validator("repository_id")
+    @classmethod
+    def validate_batch_repo(cls, v: str) -> str:
+        clean = v.strip().lower()
+        if not _UUID_RE.fullmatch(clean):
+            raise ValueError("repository_id must be a canonical UUID.")
+        return clean
+
+
+class WorkspaceOperationAudit(BaseModel):
+    """Sanitized audit record for every attempted workspace file operation (Step 18.5)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operation_id: str
+    user_id: str
+    repository_id: str
+    agent_run_id: str
+    task_id: str
+    file_path: str
+    operation: CodeChangeOperation
+    approval_status: ApprovalStatus
+    approval_ref: str = ""
+    patch_ref: str = ""
+    patch_hash: str = ""
+    previous_hash: str = ""
+    resulting_hash: str = ""
+    status: FileOperationStatus
+    error_code: str = ""
+    error_summary: str = Field(default="", max_length=512)
+    timestamp: datetime = Field(default_factory=_utcnow)
+
+
+class WorkspaceVerificationReport(BaseModel):
+    """Post-write non-executing workspace integrity & confinement verification report."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    repository_id: str
+    agent_run_id: str
+    task_id: str
+    workspace_verified: bool
+    expected_files_present: list[str] = Field(default_factory=list)
+    deleted_files_absent: list[str] = Field(default_factory=list)
+    verified_hashes: dict[str, str] = Field(default_factory=dict)
+    unexpected_paths_modified: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    summary: str = ""
+    functional_verification_pending: bool = True
+
+
+class VerificationStatus(StrEnum):
+    """Explicit outcome states for Step 18.6 functional verification runs."""
+
+    PENDING = "pending"
+    PASSED = "passed"
+    FAILED = "failed"
+    VERIFICATION_UNAVAILABLE = "verification_unavailable"
+    TIMED_OUT = "timed_out"
+    CANCELLED = "cancelled"
+    ERROR = "error"
+
+
+class FailureCategory(StrEnum):
+    """Failure classification taxonomy produced by FailureAnalysisEngine."""
+
+    IMPLEMENTATION_BUG = "implementation_bug"
+    REGRESSION = "regression"
+    TEST_FAILURE = "test_failure"
+    SYNTAX_OR_IMPORT_ERROR = "syntax_or_import_error"
+    DEPENDENCY_ISSUE = "dependency_issue"
+    ENVIRONMENT_ISSUE = "environment_issue"
+    CONFIGURATION_ISSUE = "configuration_issue"
+    TIMEOUT = "timeout"
+    INFRASTRUCTURE_FAILURE = "infrastructure_failure"
+    UNKNOWN = "unknown"
+
+
+class VerificationCommandRecord(BaseModel):
+    """Structured record of one isolated sandbox command execution."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    execution_id: str = ""
+    runtime_profile: str
+    command_profile: str
+    argv: list[str] = Field(default_factory=list)
+    status: str
+    exit_code: int | None = None
+    duration_ms: float | None = None
+    timed_out: bool = False
+    oom_killed: bool = False
+    report_status: str = "unavailable"
+    framework: str = ""
+    total_tests: int | None = None
+    passed_tests: int | None = None
+    failed_tests: int | None = None
+    skipped_tests: int | None = None
+    error_count: int | None = None
+    failures: list[dict[str, Any]] = Field(default_factory=list)
+    stdout_excerpt: str = ""
+    stderr_excerpt: str = ""
+    truncated_output: bool = False
+    error_code: str = ""
+    error_message: str = ""
+    cleanup_status: str = "pending"
+
+
+class FunctionalVerificationResult(BaseModel):
+    """Step 18.6 functional verification report bound to workspace revision and patch hashes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    verification_id: str = Field(min_length=1, max_length=64)
+    task_id: str = Field(min_length=1, max_length=64)
+    agent_run_id: str = Field(min_length=1, max_length=64)
+    repository_id: str = Field(min_length=36, max_length=64)
+    attempt_number: int = Field(ge=0)
+    verification_status: VerificationStatus
+    workspace_source: str = "coding_workspace"
+    workspace_revision: str = ""
+    applied_patch_hashes: dict[str, str] = Field(default_factory=dict)
+    command_profiles_executed: list[str] = Field(default_factory=list)
+    executions: list[VerificationCommandRecord] = Field(default_factory=list)
+    sandbox_execution_ids: list[str] = Field(default_factory=list)
+    total_tests: int | None = None
+    passed_tests: int | None = None
+    failed_tests: int | None = None
+    skipped_tests: int | None = None
+    error_count: int | None = None
+    duration_ms: float | None = None
+    failure_signature: str = ""
+    unavailable_reason: str = ""
+    summary: str = ""
+    created_at: datetime = Field(default_factory=_utcnow)
+
+    @field_validator("repository_id")
+    @classmethod
+    def validate_verification_repo(cls, v: str) -> str:
+        clean = v.strip().lower()
+        if not _UUID_RE.fullmatch(clean):
+            raise ValueError("repository_id must be a canonical UUID.")
+        return clean
+
+
+class FailureAnalysisReport(BaseModel):
+    """Structured failure diagnosis separating confirmed evidence from hypotheses."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    analysis_id: str = Field(min_length=1, max_length=64)
+    verification_id: str = Field(min_length=1, max_length=64)
+    attempt_number: int = Field(ge=0)
+    category: FailureCategory = FailureCategory.UNKNOWN
+    repair_appropriate: bool = False
+    non_repairable_reason: str = ""
+    confirmed_root_cause: str = ""
+    hypotheses: list[str] = Field(default_factory=list)
+    affected_files: list[str] = Field(default_factory=list)
+    failed_tests: list[str] = Field(default_factory=list)
+    evidence_refs: list[str] = Field(default_factory=list)
+    recommended_repair_strategy: str = ""
+    uncertainties: list[str] = Field(default_factory=list)
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    created_at: datetime = Field(default_factory=_utcnow)
+
+
+class RepairAttemptRecord(BaseModel):
+    """Bounded audit entry for one repair generation -> approval -> apply -> reverify cycle."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    attempt_number: int = Field(ge=1)
+    verification_id: str = ""
+    analysis_id: str = ""
+    failure_signature: str = ""
+    repair_artifact_id: str = ""
+    patch_hashes: dict[str, str] = Field(default_factory=dict)
+    approval_id: str = ""
+    approval_status: ApprovalStatus = ApprovalStatus.NOT_REQUIRED
+    applied_operation_ids: list[str] = Field(default_factory=list)
+    applied: bool = False
+    reverification_status: VerificationStatus = VerificationStatus.PENDING
+    status: str = Field(default="proposed", max_length=64)
+    summary: str = ""
+    created_at: datetime = Field(default_factory=_utcnow)
+
+
+class ReviewStatus(StrEnum):
+    """Developer review lifecycle states (Step 18.7)."""
+
+    PENDING = "pending"
+    READY_FOR_REVIEW = "ready_for_review"
+    AWAITING_REVIEW = "awaiting_review"
+    CHANGES_REQUESTED = "changes_requested"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    STALE = "stale"
+
+
+class DeliveryMode(StrEnum):
+    """Developer-selected delivery target after review."""
+
+    REVIEW_ONLY = "review_only"
+    COMMIT_ONLY = "commit_only"
+    PUSH_AND_PR = "push_and_pr"
+
+
+class DeliveryAction(StrEnum):
+    """Allowlisted atomic Git delivery actions (never arbitrary shell commands)."""
+
+    CREATE_BRANCH = "create_branch"
+    STAGE_CHANGES = "stage_changes"
+    CREATE_COMMIT = "create_commit"
+    PUSH_BRANCH = "push_branch"
+    CREATE_PULL_REQUEST = "create_pull_request"
+
+
+class DeliveryStatus(StrEnum):
+    """Explicit Git delivery lifecycle states."""
+
+    NOT_STARTED = "not_started"
+    REVIEW_ONLY = "review_only"
+    AWAITING_APPROVAL = "awaiting_approval"
+    APPROVED = "approved"
+    IN_PROGRESS = "in_progress"
+    BRANCH_CREATED = "branch_created"
+    STAGED = "staged"
+    COMMITTED = "committed"
+    PUSHED = "pushed"
+    PR_CREATED = "pr_created"
+    COMPLETED = "completed"
+    CONFLICT = "conflict"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    REJECTED = "rejected"
+
+
+class ReviewComment(BaseModel):
+    """Untrusted developer review comment (general, file-scoped, or line-scoped)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    comment_id: str = Field(min_length=1, max_length=64)
+    reviewer_id: str = Field(min_length=1, max_length=128)
+    file_path: str = Field(default="", max_length=1024)
+    line_number: int | None = Field(default=None, ge=1)
+    body: str = Field(min_length=1, max_length=4000)
+    created_at: datetime = Field(default_factory=_utcnow)
+
+    @field_validator("file_path")
+    @classmethod
+    def validate_comment_file_path(cls, v: str) -> str:
+        return validate_safe_relative_path(v, allow_empty=True, reject_sensitive=True)
+
+
+class ReviewDiffFile(BaseModel):
+    """Bounded, secret-scrubbed file diff entry inside DeveloperReviewPackage."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    file_path: str = Field(min_length=1, max_length=1024)
+    operation: CodeChangeOperation
+    is_binary: bool = False
+    is_renamed: bool = False
+    previous_path: str = ""
+    base_hash: str = ""
+    resulting_hash: str = ""
+    patch_hash: str = ""
+    additions: int = Field(default=0, ge=0)
+    deletions: int = Field(default=0, ge=0)
+    unified_diff: str = ""
+    diff_truncated: bool = False
+    summary: str = ""
+
+    @field_validator("file_path")
+    @classmethod
+    def validate_diff_path(cls, v: str) -> str:
+        return validate_safe_relative_path(v, allow_empty=False, reject_sensitive=True)
+
+
+class DeveloperReviewPackage(BaseModel):
+    """Immutable-per-revision developer review bundle bound to verified workspace hashes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    review_id: str = Field(min_length=1, max_length=64)
+    revision_number: int = Field(default=1, ge=1)
+    task_id: str = Field(min_length=1, max_length=64)
+    agent_run_id: str = Field(min_length=1, max_length=64)
+    repository_id: str = Field(min_length=36, max_length=64)
+    base_commit_sha: str = ""
+    workspace_revision: str = ""
+    review_digest: str = Field(min_length=16, max_length=128)
+    review_status: ReviewStatus = ReviewStatus.READY_FOR_REVIEW
+    summary: str = ""
+    recommendation: str = "ready_for_delivery"
+    applied_patch_refs: list[str] = Field(default_factory=list)
+    changed_files: list[ReviewDiffFile] = Field(default_factory=list)
+    added_count: int = Field(default=0, ge=0)
+    modified_count: int = Field(default=0, ge=0)
+    deleted_count: int = Field(default=0, ge=0)
+    total_diff_lines: int = Field(default=0, ge=0)
+    diff_truncated: bool = False
+    verification_summary: dict[str, Any] = Field(default_factory=dict)
+    repair_history: list[dict[str, Any]] = Field(default_factory=list)
+    risk_sensitive_categories: list[RiskSensitiveCategory] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    comments: list[ReviewComment] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=_utcnow)
+
+
+class ReviewRevisionRecord(BaseModel):
+    """Historical audit entry for each developer review revision."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    revision_number: int = Field(ge=1)
+    review_id: str
+    review_digest: str
+    review_status: ReviewStatus
+    comments_count: int = 0
+    feedback_summary: str = ""
+    decided_by: str = ""
+    decided_at: datetime = Field(default_factory=_utcnow)
+
+
+class DeliveryApprovalRecord(BaseModel):
+    """Explicit human approval bound to user, repo, run, review revision, digest, and base SHA."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    approval_id: str = Field(min_length=1, max_length=64)
+    approval_scope: ApprovalScope = ApprovalScope.DELIVERY
+    user_id: str = Field(min_length=1, max_length=128)
+    actor_id: str = Field(min_length=1, max_length=128)
+    repository_id: str = Field(min_length=36, max_length=64)
+    agent_run_id: str = Field(min_length=1, max_length=64)
+    task_id: str = Field(min_length=1, max_length=64)
+    review_id: str = Field(min_length=1, max_length=64)
+    review_revision: int = Field(ge=1)
+    review_digest: str = Field(min_length=16, max_length=128)
+    expected_base_sha: str = ""
+    delivery_mode: DeliveryMode = DeliveryMode.PUSH_AND_PR
+    approved_actions: list[DeliveryAction] = Field(default_factory=list)
+    branch_name: str = Field(min_length=1, max_length=160)
+    commit_message: str = Field(min_length=1, max_length=2000)
+    pr_title: str = Field(default="", max_length=256)
+    pr_body: str = Field(default="", max_length=16_000)
+    approved: bool
+    reason: str = Field(default="", max_length=1000)
+    decided_at: datetime = Field(default_factory=_utcnow)
+    expires_at: datetime | None = None
+    revoked: bool = False
+
+    @field_validator("repository_id")
+    @classmethod
+    def validate_delivery_repo(cls, v: str) -> str:
+        clean = v.strip().lower()
+        if not _UUID_RE.fullmatch(clean):
+            raise ValueError("repository_id must be a canonical UUID.")
+        return clean
+
+
+class GitOperationRecord(BaseModel):
+    """Idempotent audit record of a single Git delivery action."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operation_id: str
+    idempotency_key: str
+    action: DeliveryAction
+    status: str
+    branch_name: str = ""
+    base_sha: str = ""
+    tree_sha: str = ""
+    commit_sha: str = ""
+    pr_number: int | None = None
+    pr_url: str = ""
+    detail: str = ""
+    timestamp: datetime = Field(default_factory=_utcnow)
+
+
+class GitConflictReport(BaseModel):
+    """Structured conflict diagnostic returned when remote or base state diverged."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    conflict_type: str
+    message: str
+    branch_name: str = ""
+    expected_base_sha: str = ""
+    actual_remote_sha: str = ""
+    conflicting_files: list[str] = Field(default_factory=list)
+
+
+class GitDeliveryResult(BaseModel):
+    """Consolidated Step 18.7 Git delivery outcome (distinguishing commit, push, and PR)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    delivery_id: str
+    delivery_mode: DeliveryMode
+    delivery_status: DeliveryStatus
+    review_id: str = ""
+    review_revision: int = 0
+    review_digest: str = ""
+    branch_name: str = ""
+    base_sha: str = ""
+    tree_sha: str = ""
+    commit_sha: str = ""
+    push_status: str = "not_pushed"
+    pr_number: int | None = None
+    pr_url: str = ""
+    operations: list[GitOperationRecord] = Field(default_factory=list)
+    conflict: GitConflictReport | None = None
+    error_summary: str = ""
 
 
 class GenerationStatus(StrEnum):
@@ -667,7 +1252,50 @@ class CodingAgentState(BaseModel):
     generated_artifact: GeneratedCodeArtifact | None = None
     patch_validation_results: list[PatchValidationResult] = Field(default_factory=list)
     generation_result: CodeGenerationResult | None = None
+    plan_approval_ref: str = ""
+    patch_approval_status: ApprovalStatus = ApprovalStatus.NOT_REQUIRED
+    patch_approval_record: PatchApprovalRecord | None = None
+    consumed_approval_ids: list[str] = Field(default_factory=list)
+    applied_operation_ids: list[str] = Field(default_factory=list)
+    workspace_batch: WorkspaceOperationBatch | None = None
+    operation_audit_records: list[WorkspaceOperationAudit] = Field(default_factory=list)
+    workspace_verification: WorkspaceVerificationReport | None = None
+    patches_applied: bool = False
     functional_verification_pending: bool = True
+    planned_verification_profiles: list[dict[str, str]] = Field(default_factory=list)
+    verification_status: VerificationStatus = VerificationStatus.PENDING
+    verification_results_history: list[FunctionalVerificationResult] = Field(default_factory=list)
+    latest_verification: FunctionalVerificationResult | None = None
+    failure_analyses: list[FailureAnalysisReport] = Field(default_factory=list)
+    repair_attempts: list[RepairAttemptRecord] = Field(default_factory=list)
+    repair_attempt_count: int = Field(default=0, ge=0)
+    max_repair_attempts: int = Field(default=2, ge=0, le=5)
+    sandbox_executions_used: int = Field(default=0, ge=0)
+    max_sandbox_executions: int = Field(default=6, ge=1, le=20)
+    seen_failure_signatures: list[str] = Field(default_factory=list)
+    seen_repair_patch_hashes: list[str] = Field(default_factory=list)
+    pending_repair_artifact: GeneratedCodeArtifact | None = None
+    pending_repair_validation_results: list[PatchValidationResult] = Field(default_factory=list)
+    repair_approval_status: ApprovalStatus = ApprovalStatus.NOT_REQUIRED
+    repair_approval_record: PatchApprovalRecord | None = None
+    repair_exhausted: bool = False
+    repair_stop_reason: str = ""
+    review_revision: int = Field(default=0, ge=0)
+    review_status: ReviewStatus = ReviewStatus.PENDING
+    review_package: DeveloperReviewPackage | None = None
+    review_history: list[ReviewRevisionRecord] = Field(default_factory=list)
+    review_comments: list[ReviewComment] = Field(default_factory=list)
+    pending_review_feedback: str = ""
+    delivery_mode: DeliveryMode = DeliveryMode.REVIEW_ONLY
+    delivery_status: DeliveryStatus = DeliveryStatus.NOT_STARTED
+    delivery_branch_name: str = ""
+    delivery_commit_message: str = ""
+    delivery_pr_title: str = ""
+    delivery_pr_body: str = ""
+    delivery_approval_status: ApprovalStatus = ApprovalStatus.NOT_REQUIRED
+    delivery_approval_record: DeliveryApprovalRecord | None = None
+    git_operations: list[GitOperationRecord] = Field(default_factory=list)
+    git_delivery_result: GitDeliveryResult | None = None
     iteration_count: int = Field(default=0, ge=0)
     max_iterations: int = Field(default=3, ge=1, le=10)
     approval_status: ApprovalStatus = ApprovalStatus.NOT_REQUIRED
@@ -693,9 +1321,35 @@ class CodingAgentResult(BaseModel):
     generated_artifact: GeneratedCodeArtifact | None = None
     patch_validation_results: list[PatchValidationResult] = Field(default_factory=list)
     generation_result: CodeGenerationResult | None = None
+    patch_approval_status: ApprovalStatus = ApprovalStatus.NOT_REQUIRED
+    patch_approval_record: PatchApprovalRecord | None = None
+    workspace_batch: WorkspaceOperationBatch | None = None
+    operation_audit_records: list[WorkspaceOperationAudit] = Field(default_factory=list)
+    workspace_verification: WorkspaceVerificationReport | None = None
+    patches_applied: bool = False
     functional_verification_pending: bool = True
     changed_files: list[CodeChange] = Field(default_factory=list)
     verification_results: list[dict[str, Any]] = Field(default_factory=list)
+    verification_status: VerificationStatus = VerificationStatus.PENDING
+    latest_verification: FunctionalVerificationResult | None = None
+    verification_results_history: list[FunctionalVerificationResult] = Field(default_factory=list)
+    failure_analyses: list[FailureAnalysisReport] = Field(default_factory=list)
+    repair_attempts: list[RepairAttemptRecord] = Field(default_factory=list)
+    repair_attempt_count: int = 0
+    max_repair_attempts: int = 2
+    sandbox_executions_used: int = 0
+    repair_exhausted: bool = False
+    repair_stop_reason: str = ""
+    review_revision: int = 0
+    review_status: ReviewStatus = ReviewStatus.PENDING
+    review_package: DeveloperReviewPackage | None = None
+    review_history: list[ReviewRevisionRecord] = Field(default_factory=list)
+    delivery_mode: DeliveryMode = DeliveryMode.REVIEW_ONLY
+    delivery_status: DeliveryStatus = DeliveryStatus.NOT_STARTED
+    delivery_approval_status: ApprovalStatus = ApprovalStatus.NOT_REQUIRED
+    delivery_approval_record: DeliveryApprovalRecord | None = None
+    git_operations: list[GitOperationRecord] = Field(default_factory=list)
+    git_delivery_result: GitDeliveryResult | None = None
     unresolved_issues: list[str] = Field(default_factory=list)
     approval_status: ApprovalStatus = ApprovalStatus.NOT_REQUIRED
     iteration_count: int = 0

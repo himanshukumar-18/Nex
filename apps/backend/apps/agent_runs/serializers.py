@@ -403,6 +403,8 @@ class AgentRunApprovalSerializer(serializers.Serializer):
 
     approved = serializers.BooleanField(required=True)
     reason = serializers.CharField(required=False, default="", max_length=1000, allow_blank=True)
+    explicit_risk_acknowledged = serializers.BooleanField(required=False, default=False)
+    allow_deletions = serializers.BooleanField(required=False, default=False)
 
 
 

@@ -24,6 +24,7 @@ from app.sandbox.contracts import (
     SandboxRunSpec,
     SandboxStatus,
     WorkspaceMode,
+    WorkspaceSource,
 )
 from app.sandbox.exceptions import (
     SandboxAuthorizationError,
@@ -50,19 +51,25 @@ class SandboxRuntimeManager:
     def __init__(self, controller_client: SandboxControllerClient | None = None) -> None:
         self._controller = controller_client or SandboxControllerClient()
 
-    async def _authorize_with_backend(self, spec: SandboxRunSpec) -> None:
+    async def _authorize_with_backend(
+        self, spec: SandboxRunSpec, *, workflow_name: str = "test"
+    ) -> None:
         client = await get_http_client_instance()
+        payload: dict[str, Any] = {
+            "user_id": spec.user_id,
+            "repository_id": spec.repository_id,
+            "agent_run_id": spec.run_id,
+            "command_profile": spec.command_profile.value,
+            "runtime_profile": spec.runtime_profile.value,
+            "workspace_mode": spec.workspace_mode.value,
+            "correlation_id": spec.correlation_id,
+        }
+        if spec.workspace_source != WorkspaceSource.CANONICAL:
+            payload["workspace_source"] = spec.workspace_source.value
+            payload["coding_run_id"] = spec.coding_run_id
         resp = await client.post(
             "/api/v1/internal/sandbox/authorize/",
-            json={
-                "user_id": spec.user_id,
-                "repository_id": spec.repository_id,
-                "agent_run_id": spec.run_id,
-                "command_profile": spec.command_profile.value,
-                "runtime_profile": spec.runtime_profile.value,
-                "workspace_mode": spec.workspace_mode.value,
-                "correlation_id": spec.correlation_id,
-            },
+            json=payload,
         )
         if resp.status_code >= 500:
             raise SandboxRuntimeError(
@@ -80,6 +87,7 @@ class SandboxRuntimeManager:
                 message=reason,
                 data={"repository_id": spec.repository_id, "reason": reason},
                 correlation_id=spec.correlation_id,
+                workflow_name=workflow_name,
             )
             raise SandboxAuthorizationError(reason)
 
@@ -99,6 +107,7 @@ class SandboxRuntimeManager:
         data: dict[str, Any] | None = None,
         severity: str = "info",
         correlation_id: str = "",
+        workflow_name: str = "test",
     ) -> None:
         await runtime_event_publisher.emit(
             run_id=run_id,
@@ -107,7 +116,7 @@ class SandboxRuntimeManager:
             node="execute_in_sandbox",
             severity=severity,
             message=message,
-            workflow="test",
+            workflow=workflow_name,
             data=data or {},
             correlation_id=correlation_id,
         )
@@ -203,6 +212,9 @@ class SandboxRuntimeManager:
         extra_args: list[str] | None = None,
         target_path: str = "",
         workspace_mode: WorkspaceMode = WorkspaceMode.READ_ONLY,
+        workspace_source: WorkspaceSource = WorkspaceSource.CANONICAL,
+        coding_run_id: str = "",
+        workflow_name: str = "test",
         timeout_seconds: int | None = None,
         correlation_id: str = "",
         cancellation_event: asyncio.Event | None = None,
@@ -232,6 +244,8 @@ class SandboxRuntimeManager:
             extra_args=list(extra_args or []),
             target_path=target_path,
             workspace_mode=workspace_mode,
+            workspace_source=workspace_source,
+            coding_run_id=coding_run_id,
             timeout_seconds=eff_timeout,
             memory_mb=settings.sandbox_default_memory_mb,
             cpu_cores=settings.sandbox_default_cpu_cores,
@@ -239,7 +253,7 @@ class SandboxRuntimeManager:
             wait_for_completion=False,
         )
 
-        await self._authorize_with_backend(spec)
+        await self._authorize_with_backend(spec, workflow_name=workflow_name)
         owner_token = await self._acquire_idempotency_and_slot(
             exec_id,
             user_id,
@@ -263,6 +277,7 @@ class SandboxRuntimeManager:
                 message=f"Queued isolated {runtime_profile.value} sandbox ({command_profile.value}).",
                 data={"execution_id": exec_id, "command_profile": command_profile.value},
                 correlation_id=correlation_id,
+                workflow_name=workflow_name,
             )
 
             outcome = await self._controller.start_execution(spec)
@@ -275,6 +290,7 @@ class SandboxRuntimeManager:
                     message=f"Preparing clean-room sandbox container [profile={command_profile.value}].",
                     data={"execution_id": exec_id, "image_ref": outcome.image_ref},
                     correlation_id=correlation_id,
+                    workflow_name=workflow_name,
                 )
 
             started_emitted = outcome.status == SandboxStatus.RUNNING.value
@@ -285,6 +301,7 @@ class SandboxRuntimeManager:
                     message=f"Disposable sandbox container started [profile={command_profile.value}].",
                     data={"execution_id": exec_id, "image_ref": outcome.image_ref},
                     correlation_id=correlation_id,
+                    workflow_name=workflow_name,
                 )
 
             # Poll controller while honoring cooperative cancellation, hard deadline, and brief restart tolerance.
@@ -331,6 +348,7 @@ class SandboxRuntimeManager:
                         message=f"Disposable sandbox container started [profile={command_profile.value}].",
                         data={"execution_id": exec_id, "image_ref": outcome.image_ref},
                         correlation_id=correlation_id,
+                        workflow_name=workflow_name,
                     )
                     await self._persist_record(outcome.model_dump(mode="json"))
 
@@ -409,6 +427,7 @@ class SandboxRuntimeManager:
                     "test_summary": test_summary,
                 },
                 correlation_id=correlation_id,
+                workflow_name=workflow_name,
             )
 
             if outcome.cleanup_status == "cleaned":
@@ -419,6 +438,7 @@ class SandboxRuntimeManager:
                     message="Disposable sandbox container and staged workspace cleaned up.",
                     data={"execution_id": outcome.execution_id, "cleanup_status": outcome.cleanup_status},
                     correlation_id=correlation_id,
+                    workflow_name=workflow_name,
                 )
             elif outcome.cleanup_status == "cleanup_failed":
                 await self._emit_event(
@@ -428,6 +448,7 @@ class SandboxRuntimeManager:
                     message="Sandbox container or workspace staging cleanup failed; orphan reconciliation scheduled.",
                     data={"execution_id": outcome.execution_id, "cleanup_status": outcome.cleanup_status},
                     correlation_id=correlation_id,
+                    workflow_name=workflow_name,
                 )
 
             return outcome

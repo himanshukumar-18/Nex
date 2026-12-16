@@ -157,5 +157,8 @@ async def resume_agent_run(
         reason=payload.reason,
         actor_id=payload.actor_id,
         command=payload.command,
+        explicit_risk_acknowledged=payload.explicit_risk_acknowledged,
+        allow_deletions=payload.allow_deletions,
+        extra_decision=payload.extra_decision,
     )
     return JSONResponse(status_code=status.HTTP_200_OK, content=res)

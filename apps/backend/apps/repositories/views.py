@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import uuid
 
 from django.conf import settings
 from django.db import transaction
@@ -1386,6 +1387,336 @@ class InternalRepositorySearchView(APIView):
         out = RepositorySearchResultSerializer(payload["results"], many=True).data
         payload["results"] = out
         return Response(payload, status=status.HTTP_200_OK)
+
+
+class InternalCodingWorkspaceAuthorizeView(APIView):
+    """
+    Fail-closed internal endpoint authorizing Coding Agent controlled workspace
+    access for a specific user, repository, and AgentRun (Step 18.5).
+    """
+
+    authentication_classes = []
+    permission_classes = [HasInternalServiceKey]
+
+    def post(self, request: Request) -> Response:
+        from apps.agent_runs.models import AgentRun
+
+        data = request.data if isinstance(request.data, dict) else {}
+        user_id = str(data.get("user_id") or "").strip()
+        repo_id = str(data.get("repository_id") or "").strip()
+        run_id = str(data.get("agent_run_id") or "").strip()
+        expected_rev = str(data.get("expected_base_revision") or "").strip()
+        cid = (
+            str(data.get("correlation_id") or request.headers.get("X-Correlation-ID", "") or "internal-coding")
+            .strip()[:64]
+        )
+
+        if not user_id or not repo_id or not run_id:
+            return Response(
+                {
+                    "allowed": False,
+                    "reason": "user_id, repository_id, and agent_run_id are required.",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user = User.objects.filter(pk=user_id, is_active=True).first()
+        if user is None:
+            return Response(
+                {"allowed": False, "reason": "Target user does not exist or is inactive."},
+                status=status.HTTP_200_OK,
+            )
+
+        try:
+            repo_uuid = uuid.UUID(repo_id)
+            run_uuid = uuid.UUID(run_id)
+        except ValueError:
+            return Response(
+                {"allowed": False, "reason": "repository_id and agent_run_id must be valid UUIDs."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        repo = (
+            Repository.objects.select_related("installation")
+            .filter(pk=repo_uuid, is_active=True)
+            .first()
+        )
+        if repo is None or repo.owner_id != user.id:
+            SecurityAuditEvent.record(
+                SecurityAuditEvent.EventType.CODING_WORKSPACE_DENIED,
+                user=user,
+                request=request,
+                correlation_id=cid,
+                metadata={"repository_id": repo_id, "agent_run_id": run_id, "reason": "repo_not_owned"},
+            )
+            return Response(
+                {"allowed": False, "reason": "Repository does not exist or is not owned by the user."},
+                status=status.HTTP_200_OK,
+            )
+
+        if getattr(repo, "installation_id", None) and (
+            repo.installation.user_id != user.id or not repo.installation.is_active
+        ):
+            SecurityAuditEvent.record(
+                SecurityAuditEvent.EventType.CODING_WORKSPACE_DENIED,
+                user=user,
+                request=request,
+                correlation_id=cid,
+                metadata={"repository_id": repo_id, "agent_run_id": run_id, "reason": "installation_inactive"},
+            )
+            return Response(
+                {"allowed": False, "reason": "Repository GitHub App installation is inactive or unauthorized."},
+                status=status.HTTP_200_OK,
+            )
+
+        run = AgentRun.objects.filter(pk=run_uuid).first()
+        if run is None or run.user_id != user.id or str(run.repository_id or "") != str(repo.id):
+            SecurityAuditEvent.record(
+                SecurityAuditEvent.EventType.CODING_WORKSPACE_DENIED,
+                user=user,
+                request=request,
+                correlation_id=cid,
+                metadata={"repository_id": repo_id, "agent_run_id": run_id, "reason": "run_scope_mismatch"},
+            )
+            return Response(
+                {"allowed": False, "reason": "AgentRun is missing or does not belong to user and repository."},
+                status=status.HTTP_200_OK,
+            )
+
+        recorded_rev = str(run.commit_sha or (repo.metadata or {}).get("latest_commit_sha") or "").strip()
+        if expected_rev and recorded_rev:
+            e_low = expected_rev.lower()
+            r_low = recorded_rev.lower()
+            if e_low != r_low and not (len(e_low) >= 7 and len(r_low) >= 7 and (r_low.startswith(e_low) or e_low.startswith(r_low))):
+                SecurityAuditEvent.record(
+                    SecurityAuditEvent.EventType.CODING_WORKSPACE_DENIED,
+                    user=user,
+                    request=request,
+                    correlation_id=cid,
+                    metadata={
+                        "repository_id": repo_id,
+                        "agent_run_id": run_id,
+                        "reason": "stale_revision",
+                    },
+                )
+                return Response(
+                    {
+                        "allowed": False,
+                        "code": "STALE_REVISION",
+                        "reason": "Expected workspace revision does not match authorized AgentRun/repository revision.",
+                    },
+                    status=status.HTTP_200_OK,
+                )
+
+        SecurityAuditEvent.record(
+            SecurityAuditEvent.EventType.CODING_WORKSPACE_AUTHORIZED,
+            user=user,
+            request=request,
+            correlation_id=cid,
+            metadata={
+                "repository_id": str(repo.id),
+                "agent_run_id": str(run.id),
+                "full_name": repo.full_name,
+            },
+        )
+        return Response(
+            {
+                "allowed": True,
+                "repository_id": str(repo.id),
+                "repository_full_name": repo.full_name,
+                "agent_run_id": str(run.id),
+                "base_revision": recorded_rev,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class InternalCodingOperationAuditView(APIView):
+    """
+    Internal endpoint persisting sanitized file operation audit records from Agent
+    Runtime (idempotent by operation_id; never accepts raw file contents).
+    """
+
+    authentication_classes = []
+    permission_classes = [HasInternalServiceKey]
+
+    def post(self, request: Request) -> Response:
+        from apps.agent_runs.models import AgentRun
+
+        data = request.data if isinstance(request.data, dict) else {}
+        user_id = str(data.get("user_id") or "").strip()
+        repo_id = str(data.get("repository_id") or "").strip()
+        run_id = str(data.get("agent_run_id") or "").strip()
+        operations = data.get("operations")
+        cid = (
+            str(data.get("correlation_id") or request.headers.get("X-Correlation-ID", "") or "internal-coding")
+            .strip()[:64]
+        )
+
+        if not user_id or not repo_id or not run_id or not isinstance(operations, list):
+            return Response(
+                {"error": "user_id, repository_id, agent_run_id, and operations list are required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if len(operations) > 50:
+            return Response(
+                {"error": "Operations batch exceeds maximum size of 50."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user = User.objects.filter(pk=user_id, is_active=True).first()
+        if user is None:
+            return Response({"error": "Authorized user not found."}, status=status.HTTP_403_FORBIDDEN)
+
+        try:
+            repo_uuid = uuid.UUID(repo_id)
+            run_uuid = uuid.UUID(run_id)
+        except ValueError:
+            return Response(
+                {"error": "repository_id and agent_run_id must be valid UUIDs."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        repo = Repository.objects.filter(pk=repo_uuid, is_active=True, owner=user).first()
+        run = AgentRun.objects.filter(pk=run_uuid, user=user).first()
+        if repo is None or run is None or str(run.repository_id or "") != str(repo.id):
+            return Response(
+                {"error": "User, repository, and AgentRun ownership verification failed."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        recorded_count = 0
+        deduplicated_count = 0
+        for item in operations:
+            if not isinstance(item, dict):
+                continue
+            op_id = str(item.get("operation_id") or "").strip()[:64]
+            if not op_id:
+                continue
+
+            existing = SecurityAuditEvent.objects.filter(
+                user=user,
+                event_type__in=[
+                    SecurityAuditEvent.EventType.CODING_FILE_OPERATION_APPLIED,
+                    SecurityAuditEvent.EventType.CODING_FILE_OPERATION_FAILED,
+                ],
+                metadata__operation_id=op_id,
+                metadata__agent_run_id=str(run.id),
+            ).exists()
+            if existing:
+                deduplicated_count += 1
+                continue
+
+            op_status = str(item.get("status") or "failed").strip().lower()
+            ev_type = (
+                SecurityAuditEvent.EventType.CODING_FILE_OPERATION_APPLIED
+                if op_status == "applied"
+                else SecurityAuditEvent.EventType.CODING_FILE_OPERATION_FAILED
+            )
+            SecurityAuditEvent.record(
+                ev_type,
+                user=user,
+                request=request,
+                correlation_id=cid,
+                metadata={
+                    "operation_id": op_id,
+                    "repository_id": str(repo.id),
+                    "agent_run_id": str(run.id),
+                    "task_id": str(item.get("task_id") or "")[:64],
+                    "file_path": str(item.get("file_path") or "")[:512],
+                    "operation": str(item.get("operation") or "")[:32],
+                    "approval_status": str(item.get("approval_status") or "")[:32],
+                    "approval_ref": str(item.get("approval_ref") or "")[:128],
+                    "patch_ref": str(item.get("patch_ref") or "")[:128],
+                    "patch_hash": str(item.get("patch_hash") or "")[:128],
+                    "previous_hash": str(item.get("previous_hash") or "")[:128],
+                    "resulting_hash": str(item.get("resulting_hash") or "")[:128],
+                    "status": op_status[:32],
+                    "error_category": str(item.get("error_code") or "")[:64],
+                    "error_summary": str(item.get("error_summary") or "")[:300],
+                },
+            )
+            recorded_count += 1
+
+        return Response(
+            {
+                "repository_id": str(repo.id),
+                "agent_run_id": str(run.id),
+                "recorded": recorded_count,
+                "deduplicated": deduplicated_count,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class InternalGitDeliveryView(APIView):
+    """Internal machine-to-machine endpoint executing allowlisted Git delivery actions (Step 18.7)."""
+
+    authentication_classes = []
+    permission_classes = [HasInternalServiceKey]
+
+    def post(self, request: Request) -> Response:
+        import uuid as _uuid
+
+        from django.contrib.auth import get_user_model
+        from apps.agent_runs.models import AgentRun
+        from apps.repositories.services.git_delivery import (
+            GitDeliveryError,
+            GitHubDeliveryService,
+        )
+
+        User = get_user_model()
+        data = request.data if isinstance(request.data, dict) else {}
+        user_id = str(data.get("user_id") or "").strip()
+        repo_id = str(data.get("repository_id") or "").strip()
+        run_id = str(data.get("agent_run_id") or "").strip()
+        action = str(data.get("action") or "").strip().lower()
+        cid = str(data.get("correlation_id") or request.headers.get("X-Correlation-ID", "") or "internal-git-delivery")[:64]
+
+        if not user_id or not repo_id or not run_id or not action:
+            return Response(
+                {"error": "validation_error", "message": "user_id, repository_id, agent_run_id, and action are required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            repo_uuid = _uuid.UUID(repo_id)
+            run_uuid = _uuid.UUID(run_id)
+        except ValueError:
+            return Response(
+                {"error": "validation_error", "message": "repository_id and agent_run_id must be valid UUIDs."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user = User.objects.filter(pk=user_id, is_active=True).first()
+        repo = Repository.objects.select_related("installation").filter(pk=repo_uuid).first()
+        run = AgentRun.objects.filter(pk=run_uuid).first()
+        if user is None or repo is None or run is None:
+            return Response(
+                {"error": "not_found", "message": "Authorized user, repository, or AgentRun not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        try:
+            result = GitHubDeliveryService.execute_action(
+                user=user,
+                repository=repo,
+                agent_run=run,
+                action=action,
+                payload=data,
+                correlation_id=cid,
+            )
+            return Response(result, status=status.HTTP_200_OK)
+        except GitDeliveryError as exc:
+            body: dict[str, Any] = {"error": exc.code, "message": exc.message}
+            if exc.conflict is not None:
+                body["conflict"] = exc.conflict
+            return Response(body, status=exc.status_code)
+        except Exception as exc:
+            logger.exception("Internal Git delivery error for run %s: %s", run_id, exc)
+            return Response(
+                {"error": "GIT_DELIVERY_INTERNAL_ERROR", "message": str(exc)[:300]},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
 
 

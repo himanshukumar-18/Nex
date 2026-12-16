@@ -104,6 +104,18 @@ class ExecutionResumeRequestSchema(BaseModel):
     reason: str = Field(default="", max_length=1000, description="Optional explanation for decision")
     actor_id: str = Field(default="", max_length=64, description="User ID of human reviewer")
     command: str = Field(default="inspect", max_length=32, description="Workflow command name")
+    explicit_risk_acknowledged: bool = Field(
+        default=False,
+        description="Explicit acknowledgement for risk-sensitive coding operations",
+    )
+    allow_deletions: bool = Field(
+        default=False,
+        description="Explicit acknowledgement for file deletion operations",
+    )
+    extra_decision: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Optional Step 18.7 review/delivery decision fields",
+    )
 
 
 class ExecutionResumeResponseSchema(BaseModel):

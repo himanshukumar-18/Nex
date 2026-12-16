@@ -136,3 +136,8 @@ docker scout cves nex-sandbox-python:dev
 docker scout cves nex-sandbox-node:dev
 docker inspect --format='{{index .RepoDigests 0}}' nex-sandbox-python:dev
 ```
+
+## Coding Agent Workspace Bridge (Step 18.6)
+
+- `sandbox-controller` mounts `coding_workspaces` / `coding_workspaces_prod` **read-only (`:ro`)** at `SANDBOX_CODING_WORKSPACE_ROOT=/coding-workspaces`.
+- Requests specifying `workspace_source="coding_workspace"` require `workspace_mode="read_only"`, `coding_run_id == run_id`, backend `AgentRun.command == "coding"` ownership validation, and `.meta/<repo_uuid>/<run_id>.json` verification before staging a filtered clean-room copy into `/sandbox-staging/<execution_id>`.

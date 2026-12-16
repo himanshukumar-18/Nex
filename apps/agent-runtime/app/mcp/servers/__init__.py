@@ -17,6 +17,10 @@ from app.core.config import settings as global_settings
 from app.mcp.contracts import MCPServerConfig, MCPTransportType
 from app.mcp.exceptions import MCPConnectionError
 from app.mcp.servers.browser_adapter import build_browser_mcp_server
+from app.mcp.servers.coding_workspace_adapter import (
+    build_coding_workspace_mcp_server,
+    build_coding_workspace_unscoped_schema_server,
+)
 from app.mcp.servers.database_adapter import build_database_mcp_server
 from app.mcp.servers.docker_adapter import build_docker_mcp_server
 from app.mcp.servers.filesystem_adapter import (
@@ -100,6 +104,21 @@ def resolve_builtin_adapter_factory(
             "Filesystem adapter requires an authorized repository workspace inside NEX_WORKSPACE_ROOT."
         )
 
+    if adapter == "coding_workspace":
+        if scope and scope.user_id and bound_repo_id and scope.run_id:
+            return lambda: build_coding_workspace_mcp_server(
+                cfg=effective_cfg,
+                bound_user_id=scope.user_id,
+                bound_repository_id=bound_repo_id,
+                bound_run_id=scope.run_id,
+                require_bound_scope=True,
+            )
+        if config.is_builtin:
+            return lambda: build_coding_workspace_unscoped_schema_server()
+        raise MCPConnectionError(
+            "Coding workspace adapter requires authorized user_id, repository_id, and run_id."
+        )
+
     if adapter == "database":
         return lambda: build_database_mcp_server(cfg=effective_cfg)
 
@@ -116,6 +135,8 @@ def resolve_builtin_adapter_factory(
 __all__ = [
     "MCPBuiltinExecutionScope",
     "build_browser_mcp_server",
+    "build_coding_workspace_mcp_server",
+    "build_coding_workspace_unscoped_schema_server",
     "build_database_mcp_server",
     "build_docker_mcp_server",
     "build_filesystem_mcp_server",

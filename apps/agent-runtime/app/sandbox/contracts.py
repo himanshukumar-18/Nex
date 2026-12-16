@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
 class RuntimeProfile(StrEnum):
@@ -25,6 +28,11 @@ class CommandProfile(StrEnum):
 class WorkspaceMode(StrEnum):
     READ_ONLY = "read_only"
     ISOLATED_RW = "isolated_rw"
+
+
+class WorkspaceSource(StrEnum):
+    CANONICAL = "canonical"
+    CODING_WORKSPACE = "coding_workspace"
 
 
 class StructuredTestFailure(BaseModel):
@@ -90,11 +98,36 @@ class SandboxRunSpec(BaseModel):
     extra_args: list[str] = Field(default_factory=list)
     target_path: str = ""
     workspace_mode: WorkspaceMode = WorkspaceMode.READ_ONLY
+    workspace_source: WorkspaceSource = WorkspaceSource.CANONICAL
+    coding_run_id: str = ""
     timeout_seconds: int = 60
     memory_mb: int = 512
     cpu_cores: float = 1.0
     pids_limit: int = 64
     wait_for_completion: bool = True
+
+    @model_validator(mode="after")
+    def validate_coding_workspace_binding(self) -> SandboxRunSpec:
+        clean_coding_id = (self.coding_run_id or "").strip()
+        self.coding_run_id = clean_coding_id
+        if self.workspace_source == WorkspaceSource.CODING_WORKSPACE:
+            if not clean_coding_id or not _SAFE_RUN_ID_RE.fullmatch(clean_coding_id):
+                raise ValueError(
+                    "coding_run_id must be a valid identifier when workspace_source is 'coding_workspace'."
+                )
+            if clean_coding_id != self.run_id.strip():
+                raise ValueError(
+                    "coding_run_id must match run_id for coding workspace execution."
+                )
+            if self.workspace_mode != WorkspaceMode.READ_ONLY:
+                raise ValueError(
+                    "workspace_mode must be 'read_only' when staging a coding workspace."
+                )
+        elif clean_coding_id:
+            raise ValueError(
+                "coding_run_id is only allowed when workspace_source is 'coding_workspace'."
+            )
+        return self
 
 
 class SandboxOutcome(BaseModel):

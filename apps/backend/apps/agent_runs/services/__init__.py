@@ -277,6 +277,9 @@ class AgentRunLifecycleService:
         actor: Any,
         approved: bool,
         reason: str = "",
+        explicit_risk_acknowledged: bool = False,
+        allow_deletions: bool = False,
+        extra_decision: dict[str, Any] | None = None,
         correlation_id: str = "",
         request: Any = None,
     ) -> Any:
@@ -335,6 +338,13 @@ class AgentRunLifecycleService:
 
         # Notify runtime outside atomic block
         try:
+            extra_kwargs: dict[str, Any] = {}
+            if explicit_risk_acknowledged:
+                extra_kwargs["explicit_risk_acknowledged"] = True
+            if allow_deletions:
+                extra_kwargs["allow_deletions"] = True
+            if extra_decision:
+                extra_kwargs["extra_decision"] = extra_decision
             runtime_client.resume_execution(
                 run_id=str(locked_run.id),
                 approved=approved,
@@ -342,6 +352,7 @@ class AgentRunLifecycleService:
                 actor_id=str(actor.id),
                 command=locked_run.command,
                 correlation_id=cid,
+                **extra_kwargs,
             )
         except Exception as exc:
             logger.warning(

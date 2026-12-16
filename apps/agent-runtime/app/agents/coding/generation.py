@@ -11,9 +11,12 @@ from app.agents.coding.contracts import (
     CodeChangeOperation,
     CodingPlan,
     CodingTask,
+    FailureAnalysisReport,
+    FunctionalVerificationResult,
     GeneratedCodeArtifact,
     GeneratedCodeChange,
     GenerationStatus,
+    RepairAttemptRecord,
     RepositoryContextPackage,
     RepositoryContextRef,
     TaskUnderstanding,
@@ -249,5 +252,113 @@ class CodeGenerationEngine:
             generation_summary=summary,
             unresolved_issues=unresolved,
             context_completeness=context_package.context_completeness,
+            functional_verification_pending=True,
+        )
+
+    async def generate_repair(
+        self,
+        *,
+        task: CodingTask,
+        plan: CodingPlan | None,
+        failure_analysis: FailureAnalysisReport,
+        verification_result: FunctionalVerificationResult,
+        current_snapshots: dict[str, str],
+        previous_repair_attempts: list[RepairAttemptRecord] | None = None,
+    ) -> GeneratedCodeArtifact:
+        """Generate an isolated repair patch artifact targeting verified sandbox failures."""
+        artifact_id = f"rep-{uuid.uuid4().hex[:12]}"
+        messages, sufficient, omitted = self._prompt_builder.build_repair_prompt(
+            task=task,
+            plan=plan,
+            failure_analysis=failure_analysis,
+            verification_result=verification_result,
+            current_snapshots=current_snapshots,
+            previous_repair_attempts=previous_repair_attempts,
+        )
+        if not sufficient:
+            return GeneratedCodeArtifact(
+                artifact_id=artifact_id,
+                task_id=task.task_id,
+                repository_id=task.repository_id,
+                generation_status=GenerationStatus.CONTEXT_INSUFFICIENT,
+                changes=[],
+                generation_summary="Insufficient modified workspace context to propose a repair.",
+                unresolved_issues=[
+                    "No modified workspace snapshots or confirmed affected files available for repair."
+                ],
+                context_completeness="partial",
+                functional_verification_pending=True,
+            )
+
+        parsed = await invoke_structured_llm(
+            CodeGenerationLLMOutput,
+            messages,
+            task="debugging",
+        )
+
+        default_steps = [plan.implementation_steps[0].step_id] if (plan and plan.implementation_steps) else ["step-1"]
+        if (
+            (settings.app_env == "test" or settings.llm_provider == "mock")
+            and parsed.generation_summary == "mock_value"
+        ):
+            target_file = (
+                failure_analysis.affected_files[0]
+                if failure_analysis.affected_files
+                else (next(iter(current_snapshots)) if current_snapshots else "src/repair_target.py")
+            )
+            base_text = current_snapshots.get(target_file)
+            if base_text is not None:
+                op = CodeChangeOperation.MODIFY
+                gen_content = base_text.rstrip("\n") + "\n# mock repair update\n"
+                base_hash = compute_sha256(base_text)
+            else:
+                op = CodeChangeOperation.CREATE
+                gen_content = '"""Mock repair file."""\n'
+                base_hash = ""
+            changes = [
+                GeneratedCodeChange(
+                    change_id=f"rchg-{uuid.uuid4().hex[:8]}",
+                    file_path=target_file,
+                    operation=op,
+                    change_summary=f"Targeted repair for {target_file}",
+                    implementation_rationale=failure_analysis.confirmed_root_cause
+                    or failure_analysis.recommended_repair_strategy
+                    or "Repair verified test failure",
+                    generated_content=gen_content,
+                    base_content_hash=base_hash,
+                    related_plan_steps=default_steps,
+                )
+            ]
+            summary = f"Generated {len(changes)} repair change(s) addressing {failure_analysis.category.value}."
+            unresolved = list(omitted)
+        else:
+            changes = []
+            for item in parsed.changes:
+                base_text = current_snapshots.get(item.file_path)
+                base_hash = compute_sha256(base_text) if base_text is not None else ""
+                changes.append(
+                    GeneratedCodeChange(
+                        change_id=f"rchg-{uuid.uuid4().hex[:8]}",
+                        file_path=item.file_path,
+                        operation=item.operation,
+                        change_summary=item.change_summary,
+                        implementation_rationale=item.implementation_rationale,
+                        generated_content=item.generated_content,
+                        base_content_hash=base_hash,
+                        related_plan_steps=item.related_plan_steps or default_steps,
+                    )
+                )
+            summary = parsed.generation_summary
+            unresolved = list(dict.fromkeys([*parsed.unresolved_issues, *omitted]))
+
+        return GeneratedCodeArtifact(
+            artifact_id=artifact_id,
+            task_id=task.task_id,
+            repository_id=task.repository_id,
+            generation_status=GenerationStatus.GENERATED,
+            changes=changes,
+            generation_summary=summary,
+            unresolved_issues=unresolved,
+            context_completeness="complete" if not omitted else "partial",
             functional_verification_pending=True,
         )

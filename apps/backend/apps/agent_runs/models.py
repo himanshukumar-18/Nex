@@ -41,6 +41,7 @@ class AgentRun(BaseModel):
         FIX = "fix", "Fix"
         TEST = "test", "Test"
         SECURITY = "security", "Security"
+        CODING = "coding", "Coding"
 
     class Status(models.TextChoices):
         QUEUED = "queued", "Queued"

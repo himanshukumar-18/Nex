@@ -35,6 +35,7 @@ from rest_framework.views import APIView
 
 from apps.agent_runs.models import AgentRun
 from apps.agent_runs.serializers import (
+    AgentRunApprovalSerializer,
     AgentRunCancelResponseSerializer,
     AgentRunContextUploadSerializer,
     AgentRunCreateSerializer,
@@ -42,7 +43,6 @@ from apps.agent_runs.serializers import (
     AgentRunEventSerializer,
     AgentRunListSerializer,
     AgentRunTelemetrySerializer,
-    AgentRunApprovalSerializer,
 )
 from apps.agent_runs.services import AgentRunLifecycleError, AgentRunLifecycleService
 from apps.agent_runs.services.events import EventPublishingService
@@ -688,6 +688,8 @@ class AgentRunApproveView(APIView):
         serializer.is_valid(raise_exception=True)
         approved = serializer.validated_data["approved"]
         reason = serializer.validated_data.get("reason", "")
+        explicit_risk_acknowledged = bool(serializer.validated_data.get("explicit_risk_acknowledged", False))
+        allow_deletions = bool(serializer.validated_data.get("allow_deletions", False))
 
         try:
             resolved_run = AgentRunLifecycleService.resolve_approval(
@@ -695,6 +697,8 @@ class AgentRunApproveView(APIView):
                 actor=request.user,
                 approved=approved,
                 reason=reason,
+                explicit_risk_acknowledged=explicit_risk_acknowledged,
+                allow_deletions=allow_deletions,
                 request=request,
             )
             return Response(
@@ -726,6 +730,181 @@ class AgentRunApproveView(APIView):
                 },
                 status=status.HTTP_502_BAD_GATEWAY,
             )
+
+
+class AgentRunReviewView(APIView):
+    """
+    GET  /api/v1/agent-runs/{id}/review/  — Retrieve developer review package & diffs.
+    POST /api/v1/agent-runs/{id}/review/  — Submit comments, request revisions, or approve review.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [AuthenticatedRateThrottle]
+
+    def get(self, request: Request, id: Any) -> Response:
+        run = _get_user_run_or_404(id, request.user)
+        if run.command != AgentRun.Command.CODING:
+            return Response(
+                {"error": "invalid_command", "message": "Developer review is only available for coding runs."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        res = run.result if isinstance(run.result, dict) else {}
+        pending = res.get("pending_approval") if isinstance(res.get("pending_approval"), dict) else {}
+        details = pending.get("details") if isinstance(pending.get("details"), dict) else {}
+        return Response(
+            {
+                "run_id": str(run.id),
+                "status": run.status,
+                "review_revision": res.get("review_revision") or details.get("revision_number") or 0,
+                "review_status": res.get("review_status") or ("awaiting_review" if pending.get("action") == "coding_developer_review" else "pending"),
+                "review_package": res.get("review_package"),
+                "review_history": res.get("review_history") or [],
+                "pending_details": details if pending.get("action") == "coding_developer_review" else None,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def post(self, request: Request, id: Any) -> Response:
+        from apps.audit_logs.models import SecurityAuditEvent
+
+        run = _get_user_run_or_404(id, request.user)
+        if run.command != AgentRun.Command.CODING:
+            return Response(
+                {"error": "invalid_command", "message": "Developer review is only available for coding runs."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if run.status != AgentRun.Status.WAITING_APPROVAL:
+            return Response(
+                {"error": "invalid_status", "message": f"Run {run.id} is not awaiting developer review (status='{run.status}')."},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        data = request.data if isinstance(request.data, dict) else {}
+        decision_type = str(data.get("decision_type") or "approve").strip().lower()
+        if decision_type not in {"approve", "request_changes", "reject"}:
+            return Response(
+                {"error": "validation_error", "message": "decision_type must be 'approve', 'request_changes', or 'reject'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        reason = str(data.get("reason") or "")[:1000]
+        comments = data.get("comments") if isinstance(data.get("comments"), list) else []
+        delivery_mode = str(data.get("delivery_mode") or "review_only").strip().lower()
+        if delivery_mode not in {"review_only", "commit_only", "push_and_pr"}:
+            delivery_mode = "review_only"
+
+        extra_decision: dict[str, Any] = {
+            "decision_type": decision_type,
+            "request_changes": decision_type == "request_changes",
+            "comments": comments[:25],
+            "delivery_mode": delivery_mode,
+        }
+        for field in ("branch_name", "commit_message", "pr_title", "pr_body"):
+            if field in data and data[field] is not None:
+                extra_decision[field] = str(data[field])[:4000]
+
+        approved_bool = decision_type != "reject"
+        SecurityAuditEvent.record(
+            SecurityAuditEvent.EventType.CODING_REVIEW_SUBMITTED,
+            user=request.user,
+            request=request,
+            metadata={"agent_run_id": str(run.id), "decision_type": decision_type, "delivery_mode": delivery_mode},
+        )
+        try:
+            resolved_run = AgentRunLifecycleService.resolve_approval(
+                run=run,
+                actor=request.user,
+                approved=approved_bool,
+                reason=reason,
+                extra_decision=extra_decision,
+                request=request,
+            )
+            return Response(
+                AgentRunDetailSerializer(resolved_run, context={"request": request}).data,
+                status=status.HTTP_200_OK,
+            )
+        except AgentRunLifecycleError as exc:
+            return Response({"error": "lifecycle_error", "message": str(exc)}, status=status.HTTP_409_CONFLICT)
+
+
+class AgentRunDeliveryView(APIView):
+    """
+    GET  /api/v1/agent-runs/{id}/delivery/  — Retrieve Git delivery status & operation history.
+    POST /api/v1/agent-runs/{id}/delivery/  — Approve or reject explicit Git delivery actions.
+    """
+
+    permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [AuthenticatedRateThrottle]
+
+    def get(self, request: Request, id: Any) -> Response:
+        run = _get_user_run_or_404(id, request.user)
+        if run.command != AgentRun.Command.CODING:
+            return Response(
+                {"error": "invalid_command", "message": "Git delivery is only available for coding runs."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        res = run.result if isinstance(run.result, dict) else {}
+        pending = res.get("pending_approval") if isinstance(res.get("pending_approval"), dict) else {}
+        details = pending.get("details") if isinstance(pending.get("details"), dict) else {}
+        return Response(
+            {
+                "run_id": str(run.id),
+                "status": run.status,
+                "delivery_mode": res.get("delivery_mode") or "review_only",
+                "delivery_status": res.get("delivery_status") or ("awaiting_approval" if pending.get("action") == "coding_git_delivery_approval" else "not_started"),
+                "delivery_approval_status": res.get("delivery_approval_status") or "not_required",
+                "git_delivery_result": res.get("git_delivery_result"),
+                "git_operations": res.get("git_operations") or [],
+                "pending_details": details if pending.get("action") == "coding_git_delivery_approval" else None,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def post(self, request: Request, id: Any) -> Response:
+        from apps.audit_logs.models import SecurityAuditEvent
+
+        run = _get_user_run_or_404(id, request.user)
+        if run.command != AgentRun.Command.CODING:
+            return Response(
+                {"error": "invalid_command", "message": "Git delivery is only available for coding runs."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if run.status != AgentRun.Status.WAITING_APPROVAL:
+            return Response(
+                {"error": "invalid_status", "message": f"Run {run.id} is not awaiting delivery approval (status='{run.status}')."},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        data = request.data if isinstance(request.data, dict) else {}
+        approved = bool(data.get("approved", False))
+        reason = str(data.get("reason") or "")[:1000]
+        extra_decision: dict[str, Any] = {}
+        for field in ("branch_name", "commit_message", "pr_title", "pr_body", "delivery_mode"):
+            if field in data and data[field] is not None:
+                extra_decision[field] = str(data[field])[:4000]
+
+        if approved:
+            SecurityAuditEvent.record(
+                SecurityAuditEvent.EventType.CODING_DELIVERY_APPROVED,
+                user=request.user,
+                request=request,
+                metadata={"agent_run_id": str(run.id), "delivery_mode": extra_decision.get("delivery_mode", "")},
+            )
+        try:
+            resolved_run = AgentRunLifecycleService.resolve_approval(
+                run=run,
+                actor=request.user,
+                approved=approved,
+                reason=reason,
+                extra_decision=extra_decision,
+                request=request,
+            )
+            return Response(
+                AgentRunDetailSerializer(resolved_run, context={"request": request}).data,
+                status=status.HTTP_200_OK,
+            )
+        except AgentRunLifecycleError as exc:
+            return Response({"error": "lifecycle_error", "message": str(exc)}, status=status.HTTP_409_CONFLICT)
 
 
 

@@ -62,6 +62,7 @@ class Settings(BaseSettings):
 
     # Workspace & clean-room staging paths
     sandbox_workspace_root: str = Field(default="/workspaces")
+    sandbox_coding_workspace_root: str = Field(default="/coding-workspaces")
     sandbox_staging_dir: str = Field(default="/sandbox-staging")
     sandbox_staging_volume: str = Field(default="nex_sandbox_staging")
 
@@ -189,6 +190,12 @@ class Settings(BaseSettings):
             raise ValueError("sandbox_max_concurrent_per_user exceeds sandbox_max_concurrent_executions.")
         if self.sandbox_log_flush_timeout_seconds <= 0:
             raise ValueError("sandbox_log_flush_timeout_seconds must be strictly positive.")
+        ws_root = self.sandbox_workspace_root.strip().rstrip("/")
+        coding_root = self.sandbox_coding_workspace_root.strip().rstrip("/")
+        if not ws_root or not coding_root or ws_root == coding_root:
+            raise ValueError(
+                "sandbox_workspace_root and sandbox_coding_workspace_root must be distinct non-empty paths."
+            )
 
         if self.sandbox_docker_host and not self.sandbox_docker_host.startswith(("unix://", "tcp://", "https://")):
             raise ValueError(

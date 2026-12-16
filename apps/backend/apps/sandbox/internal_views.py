@@ -56,7 +56,21 @@ class InternalSandboxAuthorizeView(APIView):
         user_id = str(data.get("user_id", "")).strip()
         repo_id = str(data.get("repository_id", "")).strip()
         agent_run_id = str(data.get("agent_run_id", "") or "").strip()
+        workspace_source = str(data.get("workspace_source", "canonical") or "canonical").strip().lower()
+        coding_run_id = str(data.get("coding_run_id", "") or "").strip()
+        workspace_mode = str(data.get("workspace_mode", "read_only") or "read_only").strip().lower()
         cid = str(data.get("correlation_id", "") or request.headers.get("X-Correlation-ID", "") or "internal-sandbox")[:64]
+
+        if workspace_source not in {"canonical", "coding_workspace"}:
+            return Response(
+                {"allowed": False, "reason": "Unsupported sandbox workspace_source."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if workspace_source == "coding_workspace" and workspace_mode != "read_only":
+            return Response(
+                {"allowed": False, "reason": "Coding workspace sandbox verification must use read_only workspace_mode."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         if not getattr(settings, "SANDBOX_ENABLED", True):
             return Response(
@@ -99,6 +113,19 @@ class InternalSandboxAuthorizeView(APIView):
                 status=status.HTTP_200_OK,
             )
 
+        if workspace_source == "coding_workspace" and not agent_run_id:
+            SecurityAuditEvent.record(
+                SecurityAuditEvent.EventType.SANDBOX_EXECUTION_DENIED,
+                user=user,
+                request=request,
+                correlation_id=cid,
+                metadata={"repository_id": repo_id, "reason": "coding_workspace_missing_run_id"},
+            )
+            return Response(
+                {"allowed": False, "reason": "agent_run_id is required for coding workspace sandbox execution."},
+                status=status.HTTP_200_OK,
+            )
+
         if agent_run_id:
             try:
                 run_uuid = uuid.UUID(agent_run_id)
@@ -120,7 +147,44 @@ class InternalSandboxAuthorizeView(APIView):
                     {"allowed": False, "reason": "AgentRun does not exist or is not owned by the user."},
                     status=status.HTTP_200_OK,
                 )
-            if run.repository_id is not None and run.repository_id != repo.id:
+            if workspace_source == "coding_workspace":
+                if coding_run_id != str(run.id):
+                    SecurityAuditEvent.record(
+                        SecurityAuditEvent.EventType.SANDBOX_EXECUTION_DENIED,
+                        user=user,
+                        request=request,
+                        correlation_id=cid,
+                        metadata={
+                            "agent_run_id": agent_run_id,
+                            "coding_run_id": coding_run_id,
+                            "reason": "coding_run_id_mismatch",
+                        },
+                    )
+                    return Response(
+                        {"allowed": False, "reason": "coding_run_id must match authorized AgentRun ID."},
+                        status=status.HTTP_200_OK,
+                    )
+                if run.repository_id != repo.id or run.command != "coding":
+                    SecurityAuditEvent.record(
+                        SecurityAuditEvent.EventType.SANDBOX_EXECUTION_DENIED,
+                        user=user,
+                        request=request,
+                        correlation_id=cid,
+                        metadata={
+                            "agent_run_id": agent_run_id,
+                            "repository_id": repo_id,
+                            "command": run.command,
+                            "reason": "coding_workspace_run_scope_mismatch",
+                        },
+                    )
+                    return Response(
+                        {
+                            "allowed": False,
+                            "reason": "Coding workspace sandbox verification requires a repository-bound coding AgentRun.",
+                        },
+                        status=status.HTTP_200_OK,
+                    )
+            elif run.repository_id is not None and run.repository_id != repo.id:
                 SecurityAuditEvent.record(
                     SecurityAuditEvent.EventType.SANDBOX_EXECUTION_DENIED,
                     user=user,

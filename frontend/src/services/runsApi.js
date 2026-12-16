@@ -111,6 +111,26 @@ export async function approveRun(id, { approved, reason = '' }) {
   return response.data;
 }
 
+export async function getRunReview(id) {
+  const response = await api.get(`/agent-runs/${id}/review/`);
+  return response.data;
+}
+
+export async function submitRunReview(id, payload) {
+  const response = await api.post(`/agent-runs/${id}/review/`, payload);
+  return response.data;
+}
+
+export async function getRunDelivery(id) {
+  const response = await api.get(`/agent-runs/${id}/delivery/`);
+  return response.data;
+}
+
+export async function submitRunDelivery(id, payload) {
+  const response = await api.post(`/agent-runs/${id}/delivery/`, payload);
+  return response.data;
+}
+
 /**
  * Dispatch a queued agent run to the execution runtime.
  *
@@ -272,6 +292,10 @@ export const runsApi = {
   createRun,
   cancelRun,
   approveRun,
+  getRunReview,
+  submitRunReview,
+  getRunDelivery,
+  submitRunDelivery,
   dispatchRun,
   getRunEvents,
   getRunTelemetry,

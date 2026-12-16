@@ -14,10 +14,11 @@ Manages HTTP communication from the Django Backend to the internal FastAPI Agent
 import json
 import logging
 import time
-from typing import Any, Dict, Optional
+from typing import Any
 from urllib.parse import urljoin
-from django.conf import settings
+
 import httpx
+from django.conf import settings
 
 from apps.api.middleware import get_correlation_id
 from apps.api.runtime_contracts import (
@@ -84,12 +85,12 @@ class AgentRuntimeClient:
 
     def __init__(
         self,
-        base_url: Optional[str] = None,
-        secret_key: Optional[str] = None,
-        connect_timeout: Optional[float] = None,
-        read_timeout: Optional[float] = None,
-        write_timeout: Optional[float] = None,
-        pool_timeout: Optional[float] = None,
+        base_url: str | None = None,
+        secret_key: str | None = None,
+        connect_timeout: float | None = None,
+        read_timeout: float | None = None,
+        write_timeout: float | None = None,
+        pool_timeout: float | None = None,
     ) -> None:
         self.base_url = (base_url or getattr(settings, "AGENT_RUNTIME_URL", "http://agent-runtime:8001")).rstrip("/")
         self.secret_key = secret_key if secret_key is not None else getattr(settings, "INTERNAL_SERVICE_SECRET", "")
@@ -99,7 +100,7 @@ class AgentRuntimeClient:
         self.pool_timeout = pool_timeout or getattr(settings, "AGENT_RUNTIME_POOL_TIMEOUT", 5.0)
 
         # Reusable client session with bounded connection pooling
-        self._client: Optional[httpx.Client] = None
+        self._client: httpx.Client | None = None
 
     def _get_client(self) -> httpx.Client:
         if self._client is None or self._client.is_closed:
@@ -121,7 +122,7 @@ class AgentRuntimeClient:
             )
         return self._client
 
-    def _build_headers(self, custom_headers: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    def _build_headers(self, custom_headers: dict[str, str] | None = None) -> dict[str, str]:
         headers = {
             self.SERVICE_KEY_HEADER: self.secret_key,
             self.CORRELATION_ID_HEADER: get_correlation_id(),
@@ -145,10 +146,10 @@ class AgentRuntimeClient:
         self,
         method: str,
         path: str,
-        json_data: Optional[Any] = None,
-        params: Optional[Dict[str, Any]] = None,
-        custom_headers: Optional[Dict[str, str]] = None,
-    ) -> Dict[str, Any]:
+        json_data: Any | None = None,
+        params: dict[str, Any] | None = None,
+        custom_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         """
         Execute an HTTP request to the FastAPI Agent Runtime with error normalization and retries.
         """
@@ -160,7 +161,7 @@ class AgentRuntimeClient:
 
         # Idempotent methods (GET, HEAD) are allowed 1 retry on connection failure
         max_attempts = 2 if method_upper in ("GET", "HEAD") else 1
-        last_exc: Optional[Exception] = None
+        last_exc: Exception | None = None
 
         for attempt in range(1, max_attempts + 1):
             try:
@@ -231,7 +232,7 @@ class AgentRuntimeClient:
             raise AgentRuntimeUnavailableError(f"Connection failed: {str(last_exc)}") from last_exc
         raise AgentRuntimeError("Request failed without response")
 
-    def _handle_response(self, response: httpx.Response, method: str, path: str) -> Dict[str, Any]:
+    def _handle_response(self, response: httpx.Response, method: str, path: str) -> dict[str, Any]:
         """Validate and normalize HTTP responses from Agent Runtime."""
         correlation_id = get_correlation_id()
 
@@ -301,11 +302,11 @@ class AgentRuntimeClient:
         res_data = self.request("POST", "/api/v1/ping", json_data=req.to_dict())
         return ServicePingResponseContract.from_dict(res_data)
 
-    def get_status(self) -> Dict[str, Any]:
+    def get_status(self) -> dict[str, Any]:
         """Fetch runtime operational status."""
         return self.request("GET", "/api/v1/status")
 
-    def verify_task(self, task_id: str, action: str, parameters: Optional[Dict[str, Any]] = None) -> AgentTaskResponseContract:
+    def verify_task(self, task_id: str, action: str, parameters: dict[str, Any] | None = None) -> AgentTaskResponseContract:
         """Validate and dispatch a task contract to the agent runtime."""
         req = AgentTaskRequestContract(task_id=task_id, action=action, parameters=parameters or {})
         res_data = self.request("POST", "/api/v1/tasks/verify", json_data=req.to_dict())
@@ -322,17 +323,17 @@ class AgentRuntimeClient:
         command: str,
         task_description: str = "",
         target_path: str = "",
-        repository_id: Optional[str] = None,
-        commit_sha: Optional[str] = None,
-        config: Optional[Dict[str, Any]] = None,
-        timeout_seconds: Optional[float] = None,
-        dispatch_id: Optional[str] = None,
-        correlation_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        repository_id: str | None = None,
+        commit_sha: str | None = None,
+        config: dict[str, Any] | None = None,
+        timeout_seconds: float | None = None,
+        dispatch_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
         """
         Dispatch an execution request to the FastAPI Agent Execution Coordinator.
         """
-        payload: Dict[str, Any] = {
+        payload: dict[str, Any] = {
             "run_id": run_id,
             "command": command,
             "task_description": task_description,
@@ -357,7 +358,7 @@ class AgentRuntimeClient:
             custom_headers=headers if headers else None,
         )
 
-    def cancel_execution(self, run_id: str, correlation_id: Optional[str] = None) -> Dict[str, Any]:
+    def cancel_execution(self, run_id: str, correlation_id: str | None = None) -> dict[str, Any]:
         """
         Deliver cancellation signal to active execution on FastAPI runtime.
         """
@@ -376,19 +377,28 @@ class AgentRuntimeClient:
         run_id: str,
         approved: bool,
         reason: str = "",
-        actor_id: Optional[str] = None,
+        actor_id: str | None = None,
         command: str = "inspect",
-        correlation_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        correlation_id: str | None = None,
+        explicit_risk_acknowledged: bool = False,
+        allow_deletions: bool = False,
+        extra_decision: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """
         Deliver human approval decision to paused execution on FastAPI runtime.
         """
-        payload: Dict[str, Any] = {
+        payload: dict[str, Any] = {
             "approved": approved,
             "reason": reason,
             "actor_id": actor_id or "",
             "command": command,
         }
+        if explicit_risk_acknowledged:
+            payload["explicit_risk_acknowledged"] = True
+        if allow_deletions:
+            payload["allow_deletions"] = True
+        if extra_decision:
+            payload["extra_decision"] = extra_decision
         headers = {}
         if correlation_id:
             headers[self.CORRELATION_ID_HEADER] = correlation_id
@@ -400,7 +410,7 @@ class AgentRuntimeClient:
             custom_headers=headers if headers else None,
         )
 
-    def get_execution_status(self, run_id: str, correlation_id: Optional[str] = None) -> Dict[str, Any]:
+    def get_execution_status(self, run_id: str, correlation_id: str | None = None) -> dict[str, Any]:
         """
         Query active execution telemetry from FastAPI runtime.
         """
@@ -420,18 +430,18 @@ class AgentRuntimeClient:
         file_samples: list[dict[str, Any]],
         manifests: dict[str, str],
         file_inventory: list[str],
-        existing_hashes: Optional[dict[str, str]] = None,
-        existing_chunk_hashes: Optional[list[str]] = None,
+        existing_hashes: dict[str, str] | None = None,
+        existing_chunk_hashes: list[str] | None = None,
         inventory_complete: bool = False,
         reindex: bool = False,
         commit_sha: str = "",
         branch: str = "",
-        correlation_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
         """
         Dispatch repository intelligence indexing job to FastAPI runtime.
         """
-        payload: Dict[str, Any] = {
+        payload: dict[str, Any] = {
             "repository_id": repository_id,
             "file_samples": file_samples,
             "manifests": manifests,
@@ -458,8 +468,8 @@ class AgentRuntimeClient:
     def embed_query(
         self,
         query: str,
-        correlation_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
         """
         Generate a dense query embedding via FastAPI runtime's centralized LLMProvider.
         """
@@ -478,9 +488,9 @@ class AgentRuntimeClient:
 
     def mcp_connect_server(
         self,
-        payload: Dict[str, Any],
-        correlation_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        payload: dict[str, Any],
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
         """Connect an MCP server and discover its tools on FastAPI runtime."""
         headers = {self.CORRELATION_ID_HEADER: correlation_id} if correlation_id else None
         return self.request(
@@ -493,8 +503,8 @@ class AgentRuntimeClient:
     def mcp_disconnect_server(
         self,
         server_id: str,
-        correlation_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
         """Disconnect an active MCP server session on FastAPI runtime."""
         self._validate_path_segment(server_id, "server_id")
         headers = {self.CORRELATION_ID_HEADER: correlation_id} if correlation_id else None
@@ -507,8 +517,8 @@ class AgentRuntimeClient:
     def mcp_refresh_server(
         self,
         server_id: str,
-        correlation_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
         """Re-discover tools/capabilities from an active MCP server."""
         self._validate_path_segment(server_id, "server_id")
         headers = {self.CORRELATION_ID_HEADER: correlation_id} if correlation_id else None
@@ -520,9 +530,9 @@ class AgentRuntimeClient:
 
     def mcp_test_server(
         self,
-        payload: Dict[str, Any],
-        correlation_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        payload: dict[str, Any],
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
         """Smoke-test connectivity & discovery for an MCP server configuration."""
         headers = {self.CORRELATION_ID_HEADER: correlation_id} if correlation_id else None
         return self.request(
@@ -535,8 +545,8 @@ class AgentRuntimeClient:
     def mcp_server_health(
         self,
         server_id: str,
-        correlation_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
         """Check live MCP server health status from FastAPI runtime."""
         self._validate_path_segment(server_id, "server_id")
         headers = {self.CORRELATION_ID_HEADER: correlation_id} if correlation_id else None
@@ -549,8 +559,8 @@ class AgentRuntimeClient:
     def cancel_sandbox_execution(
         self,
         execution_id: str,
-        correlation_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        correlation_id: str | None = None,
+    ) -> dict[str, Any]:
         """Cancel an active disposable sandbox execution via FastAPI runtime."""
         self._validate_path_segment(execution_id, "execution_id")
         headers = {self.CORRELATION_ID_HEADER: correlation_id} if correlation_id else None
@@ -560,10 +570,10 @@ class AgentRuntimeClient:
             custom_headers=headers,
         )
 
-    def get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         return self.request("GET", path, params=params)
 
-    def post(self, path: str, json_data: Optional[Any] = None) -> Dict[str, Any]:
+    def post(self, path: str, json_data: Any | None = None) -> dict[str, Any]:
         return self.request("POST", path, json_data=json_data)
 
     def close(self) -> None:

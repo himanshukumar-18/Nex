@@ -342,3 +342,87 @@ class SandboxBackendSecurityTests(APITestCase):
         detail_old = self.client.get(f"/api/v1/sandbox/executions/{legacy.execution_id}/")
         self.assertEqual(detail_old.status_code, status.HTTP_200_OK)
         self.assertEqual(detail_old.data["test_report"], {})
+
+    def test_internal_authorize_enforces_coding_workspace_isolation(self) -> None:
+        from apps.agent_runs.models import AgentRun
+
+        coding_run = AgentRun.objects.create(
+            user=self.user_a,
+            repository=self.repo_a,
+            command=AgentRun.Command.CODING,
+            task_description="Fix calc.py",
+        )
+        inspect_run = AgentRun.objects.create(
+            user=self.user_a,
+            repository=self.repo_a,
+            command=AgentRun.Command.INSPECT,
+            task_description="Inspect repo",
+        )
+
+        with override_settings(INTERNAL_SERVICE_SECRET="nex-internal-dev-key-change-in-production"):
+            ok_resp = self.client.post(
+                "/api/v1/internal/sandbox/authorize/",
+                {
+                    "user_id": str(self.user_a.id),
+                    "repository_id": str(self.repo_a.id),
+                    "agent_run_id": str(coding_run.id),
+                    "workspace_source": "coding_workspace",
+                    "coding_run_id": str(coding_run.id),
+                    "workspace_mode": "read_only",
+                },
+                format="json",
+                **self.internal_headers,
+            )
+            self.assertEqual(ok_resp.status_code, status.HTTP_200_OK)
+            self.assertTrue(ok_resp.data["allowed"])
+
+            # Cross-user denial
+            cross_resp = self.client.post(
+                "/api/v1/internal/sandbox/authorize/",
+                {
+                    "user_id": str(self.user_b.id),
+                    "repository_id": str(self.repo_b.id),
+                    "agent_run_id": str(coding_run.id),
+                    "workspace_source": "coding_workspace",
+                    "coding_run_id": str(coding_run.id),
+                    "workspace_mode": "read_only",
+                },
+                format="json",
+                **self.internal_headers,
+            )
+            self.assertEqual(cross_resp.status_code, status.HTTP_200_OK)
+            self.assertFalse(cross_resp.data["allowed"])
+
+            # Non-coding AgentRun denial
+            cmd_resp = self.client.post(
+                "/api/v1/internal/sandbox/authorize/",
+                {
+                    "user_id": str(self.user_a.id),
+                    "repository_id": str(self.repo_a.id),
+                    "agent_run_id": str(inspect_run.id),
+                    "workspace_source": "coding_workspace",
+                    "coding_run_id": str(inspect_run.id),
+                    "workspace_mode": "read_only",
+                },
+                format="json",
+                **self.internal_headers,
+            )
+            self.assertEqual(cmd_resp.status_code, status.HTTP_200_OK)
+            self.assertFalse(cmd_resp.data["allowed"])
+
+            # Reject isolated_rw mode for coding workspace
+            rw_resp = self.client.post(
+                "/api/v1/internal/sandbox/authorize/",
+                {
+                    "user_id": str(self.user_a.id),
+                    "repository_id": str(self.repo_a.id),
+                    "agent_run_id": str(coding_run.id),
+                    "workspace_source": "coding_workspace",
+                    "coding_run_id": str(coding_run.id),
+                    "workspace_mode": "isolated_rw",
+                },
+                format="json",
+                **self.internal_headers,
+            )
+            self.assertEqual(rw_resp.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertFalse(rw_resp.data["allowed"])

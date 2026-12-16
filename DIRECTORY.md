@@ -143,7 +143,8 @@ nex - ai software engineer/
 │   │       │   │   ├── __init__.py      # Migrations marker
 │   │       │   │   ├── 0001_initial.py  # AgentRun & AgentRunEvent initial migration with 7 performance indexes
 │   │       │   │   ├── 0002_alter_agentrun_error_and_more.py # AgentRunContext model migration
-│   │       │   │   └── 0003_agent_runs_events_observability.py # Next sequence, schema version, source, workflow, stage, node, severity, unique constraint
+│   │       │   │   ├── 0003_agent_runs_events_observability.py # Next sequence, schema version, source, workflow, stage, node, severity, unique constraint
+│   │       │   │   └── 0004_alter_agentrun_command.py   # Step 18.5 'coding' command choice migration
 │   │       │   └── tests/               # Comprehensive agent run test suite (124 tests)
 │   │       │       ├── __init__.py
 │   │       │       ├── test_agent_runs.py               # Core CRUD, state machine, transitions, IDOR, filters (81 tests)
@@ -162,7 +163,9 @@ nex - ai software engineer/
 │   │       │       ├── 0002_alter_securityauditevent_event_type.py # Added GITHUB_REPOSITORIES_SYNCED
 │   │       │       ├── 0003_alter_securityauditevent_event_type.py # Added GITHUB_PULL_REQUEST_CREATED & SYNCED
 │   │       │       ├── 0004_alter_securityauditevent_add_agent_run_events.py # Added AGENT_RUN_CREATED & AGENT_RUN_CANCELLED
-│   │       │       └── 0005_alter_securityauditevent_event_type.py # Step 16 MCP SecurityAuditEvent choices
+│   │       │       ├── 0005_alter_securityauditevent_event_type.py # Step 16 MCP SecurityAuditEvent choices
+│   │       │       ├── 0006_alter_securityauditevent_event_type.py # Step 17 Sandbox SecurityAuditEvent choices
+│   │       │       └── 0007_alter_securityauditevent_event_type.py # Step 18.5 Coding workspace/operation SecurityAuditEvent choices
 │   │       ├── mcp/                     # Model Context Protocol (MCP) Governance, Credentials & Approvals (Step 16)
 │   │       │   ├── __init__.py
 │   │       │   ├── apps.py              # AppConfig (apps.mcp)
@@ -187,11 +190,11 @@ nex - ai software engineer/
 │   │       └── repositories/            # Git, GitHub App & Repository Intelligence / Hybrid RAG (Step 11, 14 & 15)
 │   │           ├── __init__.py
 │   │           ├── apps.py              # AppConfig (apps.repositories)
-│   │           ├── internal_urls.py     # /api/v1/internal/repositories/ routing (<id>/index-batch/, <id>/intelligence/, <id>/search/)
+│   │           ├── internal_urls.py     # /api/v1/internal/repositories/ routing (<id>/index-batch/, <id>/intelligence/, <id>/search/, workspace/authorize/, workspace/operations/audit/)
 │   │           ├── models.py            # GitHubInstallation, GitHubWebhookEvent, Repository, GitOperation, PullRequest, RepositoryIndex, IndexedFile, CodeSymbol, CodeDependency, CodeChunk (HNSW + FTS GIN)
 │   │           ├── serializers.py       # Serializers for GitHub sync, operations, PRs, intelligence overview, hybrid RAG search & internal search
 │   │           ├── urls.py              # /api/v1/repositories/ routing (repos, sync, status, install, callback, webhook, operations, pulls, index, intelligence, search, symbols, deps, impact)
-│   │           ├── views.py             # Public & internal repository views (trigger, status, overview, hybrid search, symbols, deps, impact, batch ingestion, internal search)
+│   │           ├── views.py             # Public & internal repository views (trigger, status, overview, hybrid search, symbols, deps, impact, batch ingestion, internal search, workspace auth & audit)
 │   │           ├── services/
 │   │           │   ├── __init__.py
 │   │           │   ├── github_app.py    # GitHubAppService (JWT RS256, token cache, webhook HMAC)
@@ -206,6 +209,7 @@ nex - ai software engineer/
 │   │           │   ├── 0005_indexedfile_codesymbol_codedependency_codechunk_and_more.py # Step 14 Repository Intelligence + HNSW vector index
 │   │           │   └── 0006_codechunk_embedding_metadata_and_fts.py # Step 15 CodeChunk embedding_model, embedding_dimensions & PostgreSQL FTS GinIndex
 │   │           └── tests/               # Repository, GitHub App, PR, Sync & pgvector Hybrid RAG test suites
+│   │               ├── test_coding_workspace_api.py
 │   │               ├── test_git_operations.py
 │   │               ├── test_github_app.py
 │   │               ├── test_pull_requests.py
@@ -260,7 +264,7 @@ nex - ai software engineer/
 │       │   │   ├── policy.py            # MCPPolicyEngine (schema validation, budgets, loop guard, Django auth, events)
 │       │   │   ├── registry.py          # MCPToolRegistry (namespacing, fingerprint tamper checks, untrusted formatting)
 │       │   │   ├── security.py          # SSRF defense, STDIO sandbox isolation, secret redaction, schema validators
-│       │   │   ├── servers/             # Built-in NEX MCP adapters (github, filesystem, database, docker, browser)
+│       │   │   ├── servers/             # Built-in NEX MCP adapters (github, filesystem, coding_workspace, database, docker, browser)
 │       │   │   └── workspace.py         # UUID-scoped read-only repository workspace resolver (/workspaces)
 │       │   ├── tools/
 │       │   │   ├── __init__.py
@@ -295,7 +299,7 @@ nex - ai software engineer/
 │       │   │   │   ├── retriever.py     # Reusable hybrid RAG evidence retriever (<untrusted_file_content> escaping & budget)
 │       │   │   │   └── schemas.py       # Parsed symbols, chunks, dependencies & impact schemas
 │       │   │   ├── state.py             # AgentState TypedDict and make_initial_state
-│       │   │   ├── coding/              # Steps 18.1–18.4 Coding Agent (contracts, lifecycle, boundaries, understanding, analyzer, planner, structure, selector, dependencies, assembler, prompt_builder, generation, patch_builder, nodes, CodingAgentWorkflow)
+│       │   │   ├── coding/              # Steps 18.1–18.7 Coding Agent (contracts, lifecycle, boundaries, understanding, analyzer, planner, structure, selector, dependencies, assembler, prompt_builder, generation, patch_builder, workspace, file_ops, verification, failure_analysis, review, git_delivery, nodes, CodingAgentWorkflow)
 │       │   │   └── test_workflow.py     # Step 17 Sandboxed verification LangGraph workflow (TestWorkflow)
 │       │   ├── sandbox/                 # Step 17 / 17.3 Sandbox Controller client, Lua concurrency quotas & orchestration
 │       │   │   ├── __init__.py
@@ -330,9 +334,12 @@ nex - ai software engineer/
 │           ├── test_runtime_events.py   # Runtime event publisher & LLM observability handler tests
 │           ├── test_service_auth.py     # Internal service key authentication & rotation tests
 │           ├── test_coding_agent_context_intelligence.py # Step 18.3 structure, file selection, dependency & context assembly tests
+│           ├── test_coding_agent_file_operations.py # Step 18.5 workspace, controlled file operations, approval, batch, recovery & MCP adapter tests
 │           ├── test_coding_agent_foundation.py # Step 18.1 Coding Agent contracts, lifecycle & approval graph tests
 │           ├── test_coding_agent_generation.py # Step 18.4 code generation, prompt builder, patch builder & validator tests
 │           ├── test_coding_agent_planning.py   # Step 18.2 TaskUnderstanding, RepositoryAnalysis, Planner & clarification tests
+│           ├── test_coding_agent_review_and_delivery.py # Step 18.7 DeveloperReviewEngine, DeliveryApprovalValidator, GitDeliveryBoundary & E2E delivery tests
+│           ├── test_coding_agent_verification_loop.py # Step 18.6 FunctionalVerificationEngine, FailureAnalysisEngine & bounded repair loop tests
 │           ├── test_sandbox_runtime.py  # Step 17 SandboxRuntimeManager & TestWorkflow unit tests
 │           ├── test_state_safety.py     # Secret redaction & state safety boundary tests
 │           └── test_workflow_integration.py # LangGraphWorkflow adapter & registry integration tests

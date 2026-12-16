@@ -200,6 +200,7 @@ services:
       MCP_MAX_RESPONSE_BYTES: ${MCP_MAX_RESPONSE_BYTES:-65536}
       MCP_MAX_SCHEMA_BYTES: ${MCP_MAX_SCHEMA_BYTES:-32768}
       NEX_WORKSPACE_ROOT: ${NEX_WORKSPACE_ROOT:-/workspaces}
+      NEX_CODING_WORKSPACE_ROOT: ${NEX_CODING_WORKSPACE_ROOT:-/coding-workspaces}
       # Step 17 — Code Sandbox Client (calls isolated sandbox-controller; zero Docker socket here)
       SANDBOX_ENABLED: ${SANDBOX_ENABLED:-true}
       SANDBOX_CONTROLLER_URL: http://sandbox-controller:8002
@@ -216,6 +217,7 @@ services:
     volumes:
       - ./apps/agent-runtime:/app
       - ./workspaces:/workspaces:ro
+      - coding_workspaces:/coding-workspaces
     depends_on:
       backend:
         condition: service_healthy
@@ -259,6 +261,7 @@ services:
       SANDBOX_ENABLED: ${SANDBOX_ENABLED:-true}
       SANDBOX_DOCKER_SOCKET: /var/run/docker.sock
       SANDBOX_WORKSPACE_ROOT: ${NEX_WORKSPACE_ROOT:-/workspaces}
+      SANDBOX_CODING_WORKSPACE_ROOT: ${NEX_CODING_WORKSPACE_ROOT:-/coding-workspaces}
       SANDBOX_STAGING_DIR: /sandbox-staging
       SANDBOX_STAGING_VOLUME: nex_sandbox_staging
       SANDBOX_PYTHON_IMAGE: ${SANDBOX_PYTHON_IMAGE:-nex-sandbox-python:dev}
@@ -286,6 +289,7 @@ services:
     volumes:
       - ./apps/sandbox-controller:/app
       - ./workspaces:/workspaces:ro
+      - coding_workspaces:/coding-workspaces:ro
       - sandbox_staging:/sandbox-staging
       - /var/run/docker.sock:/var/run/docker.sock
     networks:
@@ -374,6 +378,9 @@ volumes:
     driver: local
   sandbox_staging:
     name: nex_sandbox_staging
+    driver: local
+  coding_workspaces:
+    name: nex_coding_workspaces
     driver: local
 
 # ────────────────────────────────────────────────────────────────────────────

@@ -45,6 +45,8 @@ ALLOWED_TASK_TRANSITIONS: dict[CodingTaskStatus, frozenset[CodingTaskStatus]] = 
     CodingTaskStatus.AWAITING_APPROVAL: frozenset(
         {
             CodingTaskStatus.IMPLEMENTING,
+            CodingTaskStatus.REVIEWING,
+            CodingTaskStatus.COMPLETED,
             CodingTaskStatus.REJECTED,
             CodingTaskStatus.CANCELLED,
             CodingTaskStatus.FAILED,
@@ -54,6 +56,8 @@ ALLOWED_TASK_TRANSITIONS: dict[CodingTaskStatus, frozenset[CodingTaskStatus]] = 
         {
             CodingTaskStatus.TESTING,
             CodingTaskStatus.REVIEWING,
+            CodingTaskStatus.COMPLETED,
+            CodingTaskStatus.REJECTED,
             CodingTaskStatus.FAILED,
             CodingTaskStatus.CANCELLED,
         }
@@ -62,7 +66,9 @@ ALLOWED_TASK_TRANSITIONS: dict[CodingTaskStatus, frozenset[CodingTaskStatus]] = 
         {
             CodingTaskStatus.REVIEWING,
             CodingTaskStatus.IMPLEMENTING,
+            CodingTaskStatus.AWAITING_APPROVAL,
             CodingTaskStatus.COMPLETED,
+            CodingTaskStatus.REJECTED,
             CodingTaskStatus.FAILED,
             CodingTaskStatus.CANCELLED,
         }
@@ -71,11 +77,17 @@ ALLOWED_TASK_TRANSITIONS: dict[CodingTaskStatus, frozenset[CodingTaskStatus]] = 
         {
             CodingTaskStatus.COMPLETED,
             CodingTaskStatus.IMPLEMENTING,
+            CodingTaskStatus.AWAITING_APPROVAL,
+            CodingTaskStatus.REJECTED,
             CodingTaskStatus.FAILED,
             CodingTaskStatus.CANCELLED,
         }
     ),
-    CodingTaskStatus.COMPLETED: frozenset(),
+    CodingTaskStatus.COMPLETED: frozenset(
+        {
+            CodingTaskStatus.REVIEWING,
+        }
+    ),
     CodingTaskStatus.FAILED: frozenset(),
     CodingTaskStatus.CANCELLED: frozenset(),
     CodingTaskStatus.REJECTED: frozenset(),

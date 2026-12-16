@@ -370,6 +370,9 @@ class ExecutionCoordinator:
         actor_id: str = "",
         command: str = "inspect",
         correlation_id: str | None = None,
+        explicit_risk_acknowledged: bool = False,
+        allow_deletions: bool = False,
+        extra_decision: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         Resume an execution that was paused in 'waiting_approval' status.
@@ -440,6 +443,7 @@ class ExecutionCoordinator:
                 config = {"configurable": {"thread_id": run_id}}
                 mcp_approval_id = None
                 as_node = None
+                pending_action = None
                 if hasattr(workflow.graph, "aget_state"):
                     try:
                         snap = await workflow.graph.aget_state(config)
@@ -448,6 +452,7 @@ class ExecutionCoordinator:
                             pending = snap_values.get("pending_approval")
                             if isinstance(pending, dict):
                                 mcp_approval_id = pending.get("approval_id")
+                                pending_action = pending.get("action")
                                 if not getattr(snap, "next", ()):
                                     as_node = pending.get("resume_as_node")
                     except Exception:
@@ -458,9 +463,27 @@ class ExecutionCoordinator:
                     "actor_id": actor_id,
                     "reason": reason,
                     "decided_at": datetime.now(UTC).isoformat(),
+                    "explicit_risk_acknowledged": bool(explicit_risk_acknowledged),
+                    "allow_deletions": bool(allow_deletions),
                 }
+                if isinstance(extra_decision, dict):
+                    for key in (
+                        "decision_type",
+                        "request_changes",
+                        "comments",
+                        "delivery_mode",
+                        "branch_name",
+                        "commit_message",
+                        "pr_title",
+                        "pr_body",
+                    ):
+                        if key in extra_decision:
+                            decision_payload[key] = extra_decision[key]
                 if mcp_approval_id:
                     decision_payload["mcp_approval_id"] = str(mcp_approval_id)
+                    decision_payload["approval_id"] = str(mcp_approval_id)
+                if pending_action:
+                    decision_payload["pending_action"] = str(pending_action)
 
                 update_kwargs: dict[str, Any] = {
                     "config": config,

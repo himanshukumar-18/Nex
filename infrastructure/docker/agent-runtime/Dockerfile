@@ -66,7 +66,8 @@ WORKDIR /app
 
 COPY apps/agent-runtime/ .
 
-RUN chown -R nex:nex /app
+RUN mkdir -p /coding-workspaces \
+    && chown -R nex:nex /app /coding-workspaces
 
 USER nex
 

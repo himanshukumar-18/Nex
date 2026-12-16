@@ -305,4 +305,128 @@ describe('RunDetailPage Component', () => {
     fireEvent.click(screen.getByRole('button', { name: /Show Details/i }));
     expect(screen.getByText(/assert resp\.status == 403/i)).toBeInTheDocument();
   });
+
+  it('renders Step 18.6 coding agent verification and repair history panel', async () => {
+    runsApi.getRun.mockResolvedValue({
+      ...mockCompletedRun,
+      command: 'coding',
+      result: {
+        task_status: 'completed',
+        verification_status: 'passed',
+        functional_verification_pending: false,
+        max_repair_attempts: 2,
+        latest_verification: {
+          attempt_number: 1,
+          command_profiles_executed: ['pytest'],
+          total_tests: 5,
+          passed_tests: 5,
+          failed_tests: 0,
+          skipped_tests: 0,
+          error_count: 0,
+          summary: 'Functional verification passed (5/5 passed).',
+        },
+        failure_analyses: [
+          {
+            analysis_id: 'ana-1',
+            category: 'implementation_bug',
+            repair_appropriate: true,
+            confirmed_root_cause: 'Missing edge check in calc.sub()',
+          },
+        ],
+        repair_attempts: [
+          {
+            attempt_number: 1,
+            repair_artifact_id: 'rep-1',
+            status: 'verified',
+            approval_status: 'approved',
+            summary: 'Fixed subtraction operator',
+          },
+        ],
+      },
+    });
+
+    renderComponent(mockCompletedRun.id);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Code Sandbox/i)).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText(/Code Sandbox/i));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('coding-verification-panel')).toBeInTheDocument();
+    });
+    expect(screen.getByText('VERIFICATION: PASSED')).toBeInTheDocument();
+    expect(screen.getByText('FUNCTIONALLY VERIFIED')).toBeInTheDocument();
+    expect(screen.getByText('IMPLEMENTATION_BUG')).toBeInTheDocument();
+    expect(screen.getByText(/Missing edge check in calc\.sub\(\)/i)).toBeInTheDocument();
+    expect(screen.getByText('Attempt #1')).toBeInTheDocument();
+    expect(screen.getByText('APPROVAL: APPROVED')).toBeInTheDocument();
+  });
+
+  it('renders Step 18.7 developer review and controlled Git delivery tab', async () => {
+    runsApi.getRun.mockResolvedValue({
+      ...mockCompletedRun,
+      command: 'coding',
+      result: {
+        task_status: 'completed',
+        review_revision: 1,
+        review_status: 'approved',
+        delivery_mode: 'push_and_pr',
+        delivery_status: 'pr_created',
+        review_package: {
+          review_id: 'rev-1',
+          revision_number: 1,
+          review_digest: 'abcdef1234567890abcdef1234567890',
+          added_count: 0,
+          modified_count: 1,
+          deleted_count: 0,
+          summary: 'Review v1: 1 file(s) changed (+0 ~1 -0)',
+          changed_files: [
+            {
+              file_path: 'src/calc.py',
+              operation: 'modify',
+              additions: 2,
+              deletions: 0,
+              unified_diff: '@@ -1,2 +1,4 @@\n+def sub(a, b):\n+    return a - b',
+            },
+          ],
+        },
+        git_delivery_result: {
+          delivery_id: 'deliv-1',
+          delivery_mode: 'push_and_pr',
+          delivery_status: 'pr_created',
+          branch_name: 'nex/add-sub-1234',
+          commit_sha: 'deadbeef12345678',
+          push_status: 'pushed',
+          pr_number: 42,
+          pr_url: 'https://github.com/octo/repo/pull/42',
+        },
+        git_operations: [
+          { operation_id: 'op1', action: 'create_branch', status: 'succeeded' },
+          { operation_id: 'op2', action: 'create_commit', status: 'succeeded' },
+          { operation_id: 'op3', action: 'push_branch', status: 'succeeded' },
+          { operation_id: 'op4', action: 'create_pull_request', status: 'succeeded' },
+        ],
+      },
+    });
+
+    renderComponent(mockCompletedRun.id);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Review & Delivery/i)).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText(/Review & Delivery/i));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('coding-review-panel')).toBeInTheDocument();
+      expect(screen.getByTestId('coding-delivery-panel')).toBeInTheDocument();
+    });
+    expect(screen.getByText('REVIEW: APPROVED')).toBeInTheDocument();
+    expect(screen.getByText('DELIVERY: PR_CREATED')).toBeInTheDocument();
+    expect(screen.getByText('PUSH: PUSHED')).toBeInTheDocument();
+    expect(screen.getByText('#42 (https://github.com/octo/repo/pull/42)')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Show Diff/i }));
+    expect(screen.getByText(/def sub\(a, b\):/i)).toBeInTheDocument();
+  });
 });

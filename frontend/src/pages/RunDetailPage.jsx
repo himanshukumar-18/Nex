@@ -99,8 +99,14 @@ export function RunDetailPage() {
   const [error, setError] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
 
-  // Tab State: 'execution' | 'report' | 'telemetry' | 'diagnostics'
+  // Tab State: 'execution' | 'report' | 'telemetry' | 'diagnostics' | 'sandbox' | 'delivery'
   const [activeTab, setActiveTab] = useState('execution');
+  const [reviewCommentText, setReviewCommentText] = useState('');
+  const [reviewDeliveryMode, setReviewDeliveryMode] = useState('review_only');
+  const [deliveryBranchInput, setDeliveryBranchInput] = useState('');
+  const [deliveryCommitMsgInput, setDeliveryCommitMsgInput] = useState('');
+  const [expandedReviewFiles, setExpandedReviewFiles] = useState({});
+  const [deliveryActionLoading, setDeliveryActionLoading] = useState(false);
 
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const [cancelLoading, setCancelLoading] = useState(false);
@@ -202,7 +208,12 @@ export function RunDetailPage() {
         event_type === 'sandbox.completed' ||
         event_type === 'sandbox.failed' ||
         event_type === 'sandbox.timed_out' ||
-        event_type === 'sandbox.cancelled'
+        event_type === 'sandbox.cancelled' ||
+        event_type === 'coding.verification.finalized' ||
+        event_type === 'coding.repair_approval.required' ||
+        event_type === 'coding.review.awaiting_developer' ||
+        event_type === 'coding.delivery_approval.required' ||
+        event_type === 'coding.delivery.finalized'
       ) {
         // Re-fetch full run data upon terminal transition to load result or error
         fetchRun(true);
@@ -245,12 +256,20 @@ export function RunDetailPage() {
       });
     }
 
-    if (run?.command === 'test' || sandboxExecutions.length > 0) {
+    if (run?.command === 'test' || run?.command === 'coding' || sandboxExecutions.length > 0) {
       list.push({
         id: 'sandbox',
         label: 'Code Sandbox',
         icon: <Terminal size={14} />,
         count: sandboxExecutions.length > 0 ? sandboxExecutions.length : undefined,
+      });
+    }
+
+    if (run?.command === 'coding') {
+      list.push({
+        id: 'delivery',
+        label: 'Review & Delivery',
+        icon: <FolderGit2 size={14} />,
       });
     }
 
@@ -634,6 +653,168 @@ export function RunDetailPage() {
         {/* Tab 5: Code Sandbox Executions */}
         {activeTab === 'sandbox' && (
           <div className="flex flex-col gap-4" data-testid="tab-content-sandbox">
+            {run?.command === 'coding' &&
+              run?.result &&
+              typeof run.result === 'object' &&
+              ('verification_status' in run.result ||
+                'latest_verification' in run.result ||
+                Array.isArray(run.result.repair_attempts)) && (
+                <div
+                  className="p-4 bg-surface-elevated border border-border rounded flex flex-col gap-3"
+                  data-testid="coding-verification-panel"
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-xs font-mono font-bold uppercase tracking-wider text-text-secondary">
+                      Coding Agent Verification &amp; Repair Loop
+                    </span>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {run.result.verification_status && (
+                        <Badge
+                          variant={
+                            run.result.verification_status === 'passed'
+                              ? 'green'
+                              : run.result.verification_status === 'verification_unavailable' ||
+                                run.result.verification_status === 'timed_out' ||
+                                run.result.verification_status === 'pending'
+                              ? 'yellow'
+                              : 'red'
+                          }
+                          size="sm"
+                        >
+                          VERIFICATION: {String(run.result.verification_status).toUpperCase()}
+                        </Badge>
+                      )}
+                      <Badge
+                        variant={run.result.functional_verification_pending === false ? 'green' : 'yellow'}
+                        size="sm"
+                      >
+                        {run.result.functional_verification_pending === false
+                          ? 'FUNCTIONALLY VERIFIED'
+                          : 'VERIFICATION PENDING'}
+                      </Badge>
+                    </div>
+                  </div>
+
+                  {run.result.latest_verification && (
+                    <div className="p-2.5 bg-bg-secondary border border-border rounded flex flex-col gap-2 text-xs font-mono">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-text-primary font-bold">
+                          Latest Verification (Attempt #{run.result.latest_verification.attempt_number ?? 0})
+                        </span>
+                        <span className="text-[11px] text-text-secondary">
+                          profiles:{' '}
+                          {(run.result.latest_verification.command_profiles_executed || []).join(', ') || 'none'}
+                        </span>
+                      </div>
+                      {run.result.latest_verification.total_tests != null && (
+                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
+                          <div>
+                            <span className="text-[10px] text-text-secondary uppercase block">Total</span>
+                            <span className="font-bold">{run.result.latest_verification.total_tests}</span>
+                          </div>
+                          <div>
+                            <span className="text-[10px] text-text-secondary uppercase block">Passed</span>
+                            <span className="font-bold text-status-success">
+                              {run.result.latest_verification.passed_tests ?? 0}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[10px] text-text-secondary uppercase block">Failed</span>
+                            <span className="font-bold text-status-danger">
+                              {run.result.latest_verification.failed_tests ?? 0}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[10px] text-text-secondary uppercase block">Skipped</span>
+                            <span className="font-bold text-status-warning">
+                              {run.result.latest_verification.skipped_tests ?? 0}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[10px] text-text-secondary uppercase block">Errors</span>
+                            <span className="font-bold text-status-danger">
+                              {run.result.latest_verification.error_count ?? 0}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+                      {run.result.latest_verification.summary && (
+                        <p className="text-[11px] text-text-secondary">{run.result.latest_verification.summary}</p>
+                      )}
+                    </div>
+                  )}
+
+                  {Array.isArray(run.result.failure_analyses) && run.result.failure_analyses.length > 0 && (
+                    <div className="flex flex-col gap-1.5">
+                      <span className="text-[10px] font-mono font-bold uppercase text-text-secondary">
+                        Failure Analyses ({run.result.failure_analyses.length})
+                      </span>
+                      {run.result.failure_analyses.map((fa) => (
+                        <div
+                          key={fa.analysis_id}
+                          className="p-2 bg-bg-secondary border border-border rounded text-xs font-mono flex flex-col gap-1"
+                        >
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <Badge variant={fa.repair_appropriate ? 'yellow' : 'red'} size="sm">
+                              {String(fa.category || 'unknown').toUpperCase()}
+                            </Badge>
+                            <span className="text-[11px] text-text-secondary">
+                              {fa.repair_appropriate ? 'Repairable' : 'Non-repairable'}
+                            </span>
+                          </div>
+                          {fa.confirmed_root_cause && (
+                            <p className="text-[11px] text-text-primary">{fa.confirmed_root_cause}</p>
+                          )}
+                          {fa.non_repairable_reason && (
+                            <p className="text-[11px] text-status-danger">{fa.non_repairable_reason}</p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {Array.isArray(run.result.repair_attempts) && run.result.repair_attempts.length > 0 && (
+                    <div className="flex flex-col gap-1.5">
+                      <span className="text-[10px] font-mono font-bold uppercase text-text-secondary">
+                        Repair Attempts ({run.result.repair_attempts.length}/{run.result.max_repair_attempts ?? 2})
+                      </span>
+                      {run.result.repair_attempts.map((att) => (
+                        <div
+                          key={`${att.attempt_number}-${att.repair_artifact_id}`}
+                          className="p-2 bg-bg-secondary border border-border rounded text-xs font-mono flex items-center justify-between gap-2 flex-wrap"
+                        >
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-bold text-accent-primary">Attempt #{att.attempt_number}</span>
+                            <Badge variant="default" size="sm">
+                              {String(att.status || 'proposed').toUpperCase()}
+                            </Badge>
+                            <Badge
+                              variant={
+                                att.approval_status === 'approved'
+                                  ? 'green'
+                                  : att.approval_status === 'rejected'
+                                  ? 'red'
+                                  : 'yellow'
+                              }
+                              size="sm"
+                            >
+                              APPROVAL: {String(att.approval_status || 'not_required').toUpperCase()}
+                            </Badge>
+                          </div>
+                          {att.summary && <span className="text-[11px] text-text-secondary">{att.summary}</span>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {run.result.repair_stop_reason && (
+                    <p className="text-[11px] font-mono text-status-warning">
+                      Stop Reason: {run.result.repair_stop_reason}
+                    </p>
+                  )}
+                </div>
+              )}
+
             <div className="p-4 bg-surface-elevated border border-border rounded flex flex-col gap-3">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <span className="text-xs font-mono font-bold uppercase tracking-wider text-text-secondary">
@@ -866,7 +1047,249 @@ export function RunDetailPage() {
           </div>
         )}
 
-        {/* Tab 6: Failure & Diagnostics */}
+        {/* Tab 6: Step 18.7 Developer Review & Controlled Git Delivery */}
+        {activeTab === 'delivery' && run?.command === 'coding' && (() => {
+          const codingRes = run?.result && typeof run.result === 'object' ? run.result : {};
+          const pendingAppr = codingRes.pending_approval && typeof codingRes.pending_approval === 'object' ? codingRes.pending_approval : null;
+          const pendingAction = pendingAppr?.action || '';
+          const pendingDetails = pendingAppr?.details || {};
+          const reviewPkg = codingRes.review_package || null;
+          const gitRes = codingRes.git_delivery_result || null;
+          const gitOps = Array.isArray(codingRes.git_operations) ? codingRes.git_operations : [];
+          const reviewStatus = codingRes.review_status || (pendingAction === 'coding_developer_review' ? 'awaiting_review' : 'pending');
+          const deliveryStatus = codingRes.delivery_status || (pendingAction === 'coding_git_delivery_approval' ? 'awaiting_approval' : 'not_started');
+          const revNum = codingRes.review_revision || reviewPkg?.revision_number || pendingDetails.revision_number || 0;
+          const revDigest = reviewPkg?.review_digest || pendingDetails.review_digest || '';
+
+          const handleReviewSubmit = async (decisionType) => {
+            if (!runsApi?.submitRunReview) return;
+            setDeliveryActionLoading(true);
+            try {
+              const comments = reviewCommentText.trim() ? [{ body: reviewCommentText.trim() }] : [];
+              await runsApi.submitRunReview(run.id, {
+                decision_type: decisionType,
+                reason: reviewCommentText.trim(),
+                comments,
+                delivery_mode: reviewDeliveryMode,
+                branch_name: deliveryBranchInput.trim() || pendingDetails.branch_name || undefined,
+                commit_message: deliveryCommitMsgInput.trim() || pendingDetails.commit_message || undefined,
+              });
+              setReviewCommentText('');
+              await fetchRun(true);
+            } finally {
+              setDeliveryActionLoading(false);
+            }
+          };
+
+          const handleDeliverySubmit = async (approved) => {
+            if (!runsApi?.submitRunDelivery) return;
+            setDeliveryActionLoading(true);
+            try {
+              await runsApi.submitRunDelivery(run.id, {
+                approved,
+                reason: reviewCommentText.trim() || (approved ? 'Git delivery approved' : 'Git delivery rejected'),
+                branch_name: deliveryBranchInput.trim() || pendingDetails.branch_name || undefined,
+                commit_message: deliveryCommitMsgInput.trim() || pendingDetails.commit_message || undefined,
+              });
+              await fetchRun(true);
+            } finally {
+              setDeliveryActionLoading(false);
+            }
+          };
+
+          return (
+            <div className="flex flex-col gap-4" data-testid="tab-content-delivery">
+              <div className="p-4 bg-surface-elevated border border-border rounded flex flex-col gap-3" data-testid="coding-review-panel">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-xs font-mono font-bold uppercase tracking-wider text-text-secondary">
+                    Developer Review {revNum > 0 ? `(Revision v${revNum})` : ''}
+                  </span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Badge
+                      variant={reviewStatus === 'approved' ? 'green' : reviewStatus === 'rejected' ? 'red' : 'yellow'}
+                      size="sm"
+                    >
+                      REVIEW: {String(reviewStatus).toUpperCase()}
+                    </Badge>
+                    {revDigest && (
+                      <span className="text-[11px] font-mono text-text-secondary">
+                        digest:{String(revDigest).slice(0, 12)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {reviewPkg ? (
+                  <div className="flex flex-col gap-2 text-xs font-mono">
+                    <div className="flex items-center gap-3 flex-wrap text-text-secondary">
+                      <span className="text-status-success">+{reviewPkg.added_count ?? 0} added</span>
+                      <span className="text-accent-primary">~{reviewPkg.modified_count ?? 0} modified</span>
+                      <span className="text-status-danger">-{reviewPkg.deleted_count ?? 0} deleted</span>
+                      {reviewPkg.diff_truncated && <Badge variant="yellow" size="sm">DIFF TRUNCATED</Badge>}
+                    </div>
+                    {reviewPkg.summary && <p className="text-text-primary">{reviewPkg.summary}</p>}
+                    {Array.isArray(reviewPkg.changed_files) && reviewPkg.changed_files.map((df) => {
+                      const isOpen = Boolean(expandedReviewFiles[df.file_path]);
+                      return (
+                        <div key={df.file_path} className="p-2 bg-bg-secondary border border-border rounded flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="font-bold text-text-primary">
+                              [{String(df.operation).toUpperCase()}] {df.file_path}
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <span className="text-[11px] text-text-secondary">+{df.additions} / -{df.deletions}</span>
+                              <button
+                                type="button"
+                                onClick={() => setExpandedReviewFiles((p) => ({ ...p, [df.file_path]: !p[df.file_path] }))}
+                                className="px-2 py-0.5 text-[10px] uppercase border border-border rounded bg-surface-elevated text-accent-secondary"
+                              >
+                                {isOpen ? 'Hide Diff' : 'Show Diff'}
+                              </button>
+                            </div>
+                          </div>
+                          {isOpen && df.unified_diff && (
+                            <pre className="p-2 bg-bg-primary border border-border rounded overflow-x-auto text-[11px] whitespace-pre-wrap max-h-64">
+                              {df.unified_diff}
+                            </pre>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-xs font-mono text-text-secondary">
+                    {pendingAction === 'coding_developer_review'
+                      ? `Review v${revNum} ready for ${Array.isArray(pendingDetails.changed_files) ? pendingDetails.changed_files.length : 0} changed file(s).`
+                      : 'Developer review package will appear after functional verification passes.'}
+                  </p>
+                )}
+
+                {run.status === 'waiting_approval' && pendingAction === 'coding_developer_review' && (
+                  <div className="p-3 bg-bg-secondary border border-status-warning/40 rounded flex flex-col gap-2 text-xs font-mono" data-testid="coding-review-actions">
+                    <textarea
+                      value={reviewCommentText}
+                      onChange={(e) => setReviewCommentText(e.target.value)}
+                      placeholder="Review comments or change-request feedback..."
+                      className="w-full p-2 bg-bg-primary border border-border rounded text-text-primary"
+                      rows={2}
+                    />
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <select
+                        aria-label="Delivery Mode"
+                        value={reviewDeliveryMode}
+                        onChange={(e) => setReviewDeliveryMode(e.target.value)}
+                        className="p-1.5 bg-bg-primary border border-border rounded text-text-primary"
+                      >
+                        <option value="review_only">Review Only (No Git Delivery)</option>
+                        <option value="commit_only">Commit Only (Local Branch)</option>
+                        <option value="push_and_pr">Push Branch &amp; Open PR</option>
+                      </select>
+                      <Button size="sm" variant="primary" disabled={deliveryActionLoading} onClick={() => handleReviewSubmit('approve')}>
+                        Approve Review
+                      </Button>
+                      <Button size="sm" variant="secondary" disabled={deliveryActionLoading} onClick={() => handleReviewSubmit('request_changes')}>
+                        Request Changes
+                      </Button>
+                      <Button size="sm" variant="danger" disabled={deliveryActionLoading} onClick={() => handleReviewSubmit('reject')}>
+                        Reject
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="p-4 bg-surface-elevated border border-border rounded flex flex-col gap-3" data-testid="coding-delivery-panel">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-xs font-mono font-bold uppercase tracking-wider text-text-secondary">
+                    Controlled Git Delivery
+                  </span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Badge
+                      variant={
+                        ['pr_created', 'pushed', 'committed', 'completed', 'review_only'].includes(deliveryStatus)
+                          ? 'green'
+                          : ['conflict', 'failed', 'rejected'].includes(deliveryStatus)
+                          ? 'red'
+                          : 'yellow'
+                      }
+                      size="sm"
+                    >
+                      DELIVERY: {String(deliveryStatus).toUpperCase()}
+                    </Badge>
+                    {gitRes?.push_status && (
+                      <Badge variant={gitRes.push_status === 'pushed' ? 'green' : 'default'} size="sm">
+                        PUSH: {String(gitRes.push_status).toUpperCase()}
+                      </Badge>
+                    )}
+                  </div>
+                </div>
+
+                {gitRes && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs font-mono">
+                    <div><span className="text-text-secondary">Branch:</span> {gitRes.branch_name || '—'}</div>
+                    <div><span className="text-text-secondary">Commit SHA:</span> {gitRes.commit_sha ? gitRes.commit_sha.slice(0, 12) : '—'}</div>
+                    {gitRes.pr_url && (
+                      <div className="sm:col-span-2">
+                        <span className="text-text-secondary">Pull Request:</span>{' '}
+                        <a href={gitRes.pr_url} target="_blank" rel="noreferrer" className="text-accent-primary underline">
+                          #{gitRes.pr_number} ({gitRes.pr_url})
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {gitRes?.conflict && (
+                  <Alert variant="danger" title={`GIT CONFLICT: ${gitRes.conflict.conflict_type}`}>
+                    <p className="text-xs font-mono">{gitRes.conflict.message}</p>
+                  </Alert>
+                )}
+
+                {gitOps.length > 0 && (
+                  <div className="flex flex-col gap-1 text-xs font-mono">
+                    {gitOps.map((op) => (
+                      <div key={op.operation_id} className="flex items-center justify-between p-1.5 bg-bg-secondary border border-border rounded">
+                        <span>{String(op.action).toUpperCase()}</span>
+                        <Badge variant={op.status === 'succeeded' ? 'green' : 'red'} size="sm">
+                          {String(op.status).toUpperCase()}
+                        </Badge>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {run.status === 'waiting_approval' && pendingAction === 'coding_git_delivery_approval' && (
+                  <div className="p-3 bg-bg-secondary border border-status-warning/40 rounded flex flex-col gap-2 text-xs font-mono" data-testid="coding-delivery-actions">
+                    <input
+                      type="text"
+                      value={deliveryBranchInput || pendingDetails.branch_name || ''}
+                      onChange={(e) => setDeliveryBranchInput(e.target.value)}
+                      placeholder="Delivery branch name (e.g. nex/feature-123)"
+                      className="p-1.5 bg-bg-primary border border-border rounded text-text-primary"
+                    />
+                    <textarea
+                      value={deliveryCommitMsgInput || pendingDetails.commit_message || ''}
+                      onChange={(e) => setDeliveryCommitMsgInput(e.target.value)}
+                      placeholder="Commit message..."
+                      className="p-1.5 bg-bg-primary border border-border rounded text-text-primary"
+                      rows={2}
+                    />
+                    <div className="flex items-center gap-2">
+                      <Button size="sm" variant="primary" disabled={deliveryActionLoading} onClick={() => handleDeliverySubmit(true)}>
+                        Approve Git Delivery
+                      </Button>
+                      <Button size="sm" variant="danger" disabled={deliveryActionLoading} onClick={() => handleDeliverySubmit(false)}>
+                        Reject Delivery
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Tab 7: Failure & Diagnostics */}
         {activeTab === 'diagnostics' && (
           <div className="flex flex-col gap-4" data-testid="tab-content-diagnostics">
             <Alert variant="danger" title="AGENT RUN FAILURE DIAGNOSTICS">

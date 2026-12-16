@@ -277,6 +277,7 @@ services:
       MCP_MAX_RESPONSE_BYTES: ${MCP_MAX_RESPONSE_BYTES:-65536}
       MCP_MAX_SCHEMA_BYTES: ${MCP_MAX_SCHEMA_BYTES:-32768}
       NEX_WORKSPACE_ROOT: ${NEX_WORKSPACE_ROOT:-/workspaces}
+      NEX_CODING_WORKSPACE_ROOT: ${NEX_CODING_WORKSPACE_ROOT:-/coding-workspaces}
       # Step 17 — Code Sandbox Client
       SANDBOX_ENABLED: ${SANDBOX_ENABLED:-true}
       SANDBOX_CONTROLLER_URL: http://sandbox-controller:8002
@@ -292,6 +293,7 @@ services:
       # MCP_DOCKER_PROXY_URL: ${MCP_DOCKER_PROXY_URL}
     volumes:
       - ${NEX_HOST_WORKSPACE_DIR:-./workspaces}:/workspaces:ro
+      - coding_workspaces_prod:/coding-workspaces
     depends_on:
       backend:
         condition: service_healthy
@@ -351,6 +353,7 @@ services:
       SANDBOX_DOCKER_TLS_CLIENT_CERT: ${SANDBOX_DOCKER_TLS_CLIENT_CERT:-/run/secrets/sandbox_tls/cert.pem}
       SANDBOX_DOCKER_TLS_CLIENT_KEY: ${SANDBOX_DOCKER_TLS_CLIENT_KEY:-/run/secrets/sandbox_tls/key.pem}
       SANDBOX_WORKSPACE_ROOT: ${NEX_WORKSPACE_ROOT:-/workspaces}
+      SANDBOX_CODING_WORKSPACE_ROOT: ${NEX_CODING_WORKSPACE_ROOT:-/coding-workspaces}
       SANDBOX_STAGING_DIR: /sandbox-staging
       SANDBOX_STAGING_VOLUME: nex_sandbox_staging_prod
       SANDBOX_PYTHON_IMAGE: ${SANDBOX_PYTHON_IMAGE:?SANDBOX_PYTHON_IMAGE with @sha256 digest is required in production}
@@ -378,6 +381,7 @@ services:
       SANDBOX_ENV_ALLOWLIST: '${SANDBOX_ENV_ALLOWLIST:-[]}'
     volumes:
       - ${NEX_HOST_WORKSPACE_DIR:-./workspaces}:/workspaces:ro
+      - coding_workspaces_prod:/coding-workspaces:ro
       - sandbox_staging_prod:/sandbox-staging
       - ${SANDBOX_TLS_DIR:-./secrets/sandbox_tls}:/run/secrets/sandbox_tls:ro
       - ${SANDBOX_HOST_DOCKER_SOCKET:-/run/user/1001/docker.sock}:/var/run/docker.sock
@@ -498,6 +502,9 @@ volumes:
     driver: local
   sandbox_staging_prod:
     name: nex_sandbox_staging_prod
+    driver: local
+  coding_workspaces_prod:
+    name: nex_coding_workspaces_prod
     driver: local
 
 # ────────────────────────────────────────────────────────────────────────────

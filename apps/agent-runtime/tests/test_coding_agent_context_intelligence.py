@@ -463,7 +463,7 @@ async def test_workflow_runs_step18_3_pipeline_and_preserves_context_package_acr
             },
             as_node="validate_context_package",
         )
-        completed = await wf.execute(
+        paused_patch = await wf.execute(
             WorkflowContext(
                 run_id=ctx.run_id,
                 command="coding",
@@ -472,7 +472,9 @@ async def test_workflow_runs_step18_3_pipeline_and_preserves_context_package_acr
                 resume=True,
             )
         )
+        snap_review = await wf.graph.aget_state({"configurable": {"thread_id": ctx.run_id}})
 
-    assert completed.status == "completed"
-    assert completed.result["file_selection"]["selected_files"][0]["file_path"] == "apps/backend/apps/sandbox/serializers.py"
-    assert completed.result["context_package"]["snippets"][0]["symbol_name"] == "SandboxExecutionSerializer"
+    assert paused_patch.status == "waiting_approval"
+    assert paused_patch.result["pending_approval"]["action"] == "coding_patch_approval"
+    assert snap_review.values["result"]["file_selection"]["selected_files"][0]["file_path"] == "apps/backend/apps/sandbox/serializers.py"
+    assert snap_review.values["result"]["context_package"]["snippets"][0]["symbol_name"] == "SandboxExecutionSerializer"

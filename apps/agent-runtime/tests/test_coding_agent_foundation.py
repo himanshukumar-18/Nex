@@ -319,12 +319,18 @@ async def test_coding_workflow_checkpoint_approval_pause_and_resume() -> None:
             correlation_id="corr-coding-1",
             resume=True,
         )
-        completed = await wf.execute(resumed_ctx)
-        assert completed.status == "completed"
-        assert completed.result is not None
-        assert completed.result["task_status"] == "reviewing"
-        assert completed.result["approval_status"] == "approved"
-        assert completed.result["functional_verification_pending"] is True
+        paused_patch = await wf.execute(resumed_ctx)
+        assert paused_patch.status == "waiting_approval"
+        assert paused_patch.result is not None
+        assert paused_patch.result["pending_approval"]["action"] == "coding_patch_approval"
+        assert paused_patch.result["pending_approval"]["resume_as_node"] == "prepare_review_result"
+
+        snap_review = await wf.graph.aget_state({"configurable": {"thread_id": ctx.run_id}})
+        validate_state_safety(snap_review.values)
+        assert snap_review.values["result"]["task_status"] == "reviewing"
+        assert snap_review.values["result"]["approval_status"] == "approved"
+        assert snap_review.values["result"]["functional_verification_pending"] is True
+        assert snap_review.values["result"]["patches_applied"] is False
 
 
 @pytest.mark.asyncio
